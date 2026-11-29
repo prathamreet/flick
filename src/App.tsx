@@ -25,7 +25,8 @@ import {
   loadProgress,
   loadScopes,
   requestGalleryPermission,
-  saveProgress,
+  saveArchivedKeptIds,
+  saveSessionMeta,
 } from './galleryService';
 import { getPalette, RADII, SPACING, ThemePreference, TOUCH_MIN } from './theme';
 import {
@@ -73,7 +74,7 @@ function FlickMain() {
   const cardRef = useRef<SwipeCardHandle>(null);
   const archivedKeptSetRef = useRef<Set<string>>(new Set());
 
-  const persistNow = useCallback(
+  const persistMetaNow = useCallback(
     (snapshot: {
       sessionKeptIds: string[];
       totalKeptCount: number;
@@ -81,21 +82,7 @@ function FlickMain() {
       batchSize: number;
       sortOrder: SortOrder;
       themePreference: ThemePreference;
-    }) => {
-      const merged = Array.from(archivedKeptSetRef.current);
-      for (let i = 0; i < snapshot.sessionKeptIds.length; i++) {
-        const id = snapshot.sessionKeptIds[i];
-        if (!archivedKeptSetRef.current.has(id)) merged.push(id);
-      }
-      return saveProgress({
-        keptIds: merged,
-        totalKeptCount: snapshot.totalKeptCount,
-        totalDeletedCount: snapshot.totalDeletedCount,
-        batchSize: snapshot.batchSize,
-        sortOrder: snapshot.sortOrder,
-        themePreference: snapshot.themePreference,
-      });
-    },
+    }) => saveSessionMeta(snapshot),
     [],
   );
 
@@ -104,8 +91,16 @@ function FlickMain() {
       scopeId: string;
       order: SortOrder;
       demoMode: boolean;
+      extraSkipIds?: string[];
     }) => {
-      const skip = archivedKeptSetRef.current;
+      let skip: ReadonlySet<string> = archivedKeptSetRef.current;
+      if (params.extraSkipIds && params.extraSkipIds.length > 0) {
+        const merged = new Set(archivedKeptSetRef.current);
+        for (let i = 0; i < params.extraSkipIds.length; i++) {
+          merged.add(params.extraSkipIds[i]);
+        }
+        skip = merged;
+      }
       if (params.demoMode) {
         const demoAssets = getDemoAssets(params.scopeId, params.order, skip);
         setTriage((prev) => ({ ...prev, queue: demoAssets }));
@@ -121,7 +116,7 @@ function FlickMain() {
           scopeId: params.scopeId,
           sortOrder: params.order,
           skipIds: skip,
-          targetCount: 20,
+          targetCount: 8,
         });
         setTriage((prev) => ({ ...prev, queue: page.assets }));
         setHasMoreAssets(page.hasNextPage);
@@ -136,17 +131,18 @@ function FlickMain() {
   const bootstrap = useCallback(
     async (forceDemo = false) => {
       const progress = await loadProgress();
-      archivedKeptSetRef.current = new Set(progress.keptIds);
+      archivedKeptSetRef.current = new Set(progress.archivedKeptIds);
       setArchivedKeptCount(archivedKeptSetRef.current.size);
       setSortOrder(progress.sortOrder);
       setThemePreference(progress.themePreference);
-      setTriage(
-        createInitialTriageState(
+      setTriage({
+        ...createInitialTriageState(
           progress.totalKeptCount,
           progress.totalDeletedCount,
           progress.batchSize,
         ),
-      );
+        sessionKeptIds: progress.sessionKeptIds,
+      });
 
       if (forceDemo || Platform.OS === 'web') {
         setScopes(getDemoScopes());
@@ -155,6 +151,7 @@ function FlickMain() {
           scopeId: 'all',
           order: progress.sortOrder,
           demoMode: true,
+          extraSkipIds: progress.sessionKeptIds,
         });
         return;
       }
@@ -172,6 +169,7 @@ function FlickMain() {
         scopeId: 'all',
         order: progress.sortOrder,
         demoMode: false,
+        extraSkipIds: progress.sessionKeptIds,
       });
     },
     [loadQueueForScope],
@@ -198,17 +196,16 @@ function FlickMain() {
     themePreference,
   };
 
-  // Debounced persistence keeps rapid swiping O(1) without per-swipe JSON.stringify.
+  // Debounced metadata persistence keeps swipes <2KB JSON instead of re-serializing 10k IDs.
   useEffect(() => {
     if (permissionState === 'loading') return;
     const timer = setTimeout(() => {
-      void persistNow(latestSnapshotRef.current);
+      void persistMetaNow(latestSnapshotRef.current);
     }, 800);
     return () => clearTimeout(timer);
   }, [
-    archivedKeptCount,
     permissionState,
-    persistNow,
+    persistMetaNow,
     sortOrder,
     themePreference,
     triage.batchSize,
@@ -223,11 +220,11 @@ function FlickMain() {
         permissionState !== 'loading' &&
         (nextState === 'background' || nextState === 'inactive')
       ) {
-        void persistNow(latestSnapshotRef.current);
+        void persistMetaNow(latestSnapshotRef.current);
       }
     });
     return () => sub.remove();
-  }, [permissionState, persistNow]);
+  }, [permissionState, persistMetaNow]);
 
   // Prefetch next MediaStore page smoothly before the buffered queue runs low.
   useEffect(() => {
@@ -283,18 +280,25 @@ function FlickMain() {
     triage.sessionKeptIds,
   ]);
 
-  // Pre-decode upcoming 2 photos on native so swipes reveal the next image instantaneously.
+  // Pre-warm disk cache for the next 3 photos without bloating RAM with decoded bitmaps.
   useEffect(() => {
     if (Platform.OS === 'web') return;
     const uris: string[] = [];
-    const second = triage.queue[1]?.uri;
-    const third = triage.queue[2]?.uri;
-    if (typeof second === 'string') uris.push(second);
-    if (typeof third === 'string') uris.push(third);
+    for (let i = 1; i <= 3; i++) {
+      const uri = triage.queue[i]?.uri;
+      if (typeof uri === 'string') uris.push(uri);
+    }
     if (uris.length > 0) {
-      void Image.prefetch(uris);
+      void Image.prefetch(uris, 'disk');
     }
   }, [triage.queue]);
+
+  // Free decoded full-screen swipe bitmaps when opening the review grid.
+  useEffect(() => {
+    if (Platform.OS !== 'web' && reviewOpen) {
+      void Image.clearMemoryCache();
+    }
+  }, [reviewOpen]);
 
   useEffect(() => {
     if (!toastText) return;
@@ -308,6 +312,7 @@ function FlickMain() {
       archivedKeptSetRef.current.add(ids[i]);
     }
     setArchivedKeptCount(archivedKeptSetRef.current.size);
+    void saveArchivedKeptIds(Array.from(archivedKeptSetRef.current));
   }, []);
 
   const handleSwipeComplete = useCallback(
@@ -392,6 +397,7 @@ function FlickMain() {
     setScopeSheetOpen(false);
     archivedKeptSetRef.current.clear();
     setArchivedKeptCount(0);
+    void saveArchivedKeptIds([]);
     setTriage((prev) => ({
       ...prev,
       batchNumber: 1,
@@ -409,7 +415,27 @@ function FlickMain() {
     setToastText('Previously kept photos restored to queue');
   };
 
-  const handleKeepAllAndContinue = () => {
+  const handleToggleRescue = useCallback((id: string) => {
+    setTriage((prev) => toggleRescueAsset(prev, id));
+  }, []);
+
+  const handleReturnFromReview = useCallback(() => {
+    setReviewError(null);
+    setReviewOpen(false);
+  }, []);
+
+  const handlePressToss = useCallback(() => {
+    cardRef.current?.triggerSwipe('delete');
+  }, []);
+
+  const handlePressKeep = useCallback(() => {
+    cardRef.current?.triggerSwipe('keep');
+  }, []);
+
+  const handleOpenScope = useCallback(() => setScopeSheetOpen(true), []);
+  const handleOpenReview = useCallback(() => setReviewOpen(true), []);
+
+  const handleKeepAllAndContinue = useCallback(() => {
     setReviewError(null);
     setTriage((prev) => {
       const committed = commitSessionReview(
@@ -421,9 +447,9 @@ function FlickMain() {
     });
     setReviewOpen(false);
     setToastText('Batch photos kept');
-  };
+  }, [mergeArchivedKept]);
 
-  const handleConfirmDelete = async () => {
+  const handleConfirmDelete = useCallback(async () => {
     const pending = getPendingDeleteAssets(triage);
     if (pending.length === 0) {
       handleKeepAllAndContinue();
@@ -462,7 +488,11 @@ function FlickMain() {
     } finally {
       setIsDeleting(false);
     }
-  };
+  }, [handleKeepAllAndContinue, mergeArchivedKept, permissionState, triage]);
+
+  const handleConfirmDeletePress = useCallback(() => {
+    void handleConfirmDelete();
+  }, [handleConfirmDelete]);
 
   const activeScope = scopes.find((s) => s.id === selectedScopeId) ?? {
     id: 'all',
@@ -545,15 +575,10 @@ function FlickMain() {
             canReturnToDeck={triage.queue.length > 0}
             isDeleting={isDeleting}
             errorMessage={reviewError}
-            onToggleRescue={(id) =>
-              setTriage((prev) => toggleRescueAsset(prev, id))
-            }
-            onConfirmDelete={() => void handleConfirmDelete()}
+            onToggleRescue={handleToggleRescue}
+            onConfirmDelete={handleConfirmDeletePress}
             onKeepAllAndContinue={handleKeepAllAndContinue}
-            onReturnToDeck={() => {
-              setReviewError(null);
-              setReviewOpen(false);
-            }}
+            onReturnToDeck={handleReturnFromReview}
           />
         ) : (
           <View style={styles.deckShell}>
@@ -578,7 +603,7 @@ function FlickMain() {
               </View>
 
               <Pressable
-                onPress={() => setScopeSheetOpen(true)}
+                onPress={handleOpenScope}
                 style={[
                   styles.scopeChip,
                   {
@@ -677,7 +702,7 @@ function FlickMain() {
             <View style={styles.dock}>
               <Pressable
                 disabled={!topAsset}
-                onPress={() => cardRef.current?.triggerSwipe('delete')}
+                onPress={handlePressToss}
                 style={[
                   styles.dockActionBtn,
                   {
@@ -714,7 +739,7 @@ function FlickMain() {
 
               <Pressable
                 disabled={!topAsset}
-                onPress={() => cardRef.current?.triggerSwipe('keep')}
+                onPress={handlePressKeep}
                 style={[
                   styles.dockActionBtn,
                   {
@@ -749,7 +774,7 @@ function FlickMain() {
               </Text>
               <Pressable
                 disabled={triage.markedForDelete.length === 0}
-                onPress={() => setReviewOpen(true)}
+                onPress={handleOpenReview}
                 style={[
                   styles.reviewPill,
                   {
