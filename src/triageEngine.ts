@@ -1,4 +1,6 @@
 export type SortOrder = 'newest' | 'oldest';
+export type MediaFilter = 'all' | 'photo' | 'video';
+export type MediaKind = 'photo' | 'video';
 export type TriageAction = 'keep' | 'trash';
 
 export interface PhotoAsset {
@@ -8,46 +10,42 @@ export interface PhotoAsset {
   width: number;
   height: number;
   creationTime: number;
+  mediaType?: MediaKind;
+  duration?: number;
   albumId?: string;
 }
 
 export interface ScopeOption {
-  id: string; // 'all' | 'screenshots' | album id
+  id: string; // 'all' | MediaStore bucketId | 'tree:<volume>:<path>'
   title: string;
   count: number;
-}
-
-export interface HistoryEntry {
-  asset: PhotoAsset;
-  action: TriageAction;
+  relativePath?: string;
+  photoCount?: number;
+  videoCount?: number;
 }
 
 export interface TriageState {
-  batchSize: number;
-  batchNumber: number;
-  batchReviewedCount: number;
   queue: PhotoAsset[];
+  lastKeptAsset: PhotoAsset | null;
+  folderReviewedCount: number;
+  folderTrashedCount: number;
+  folderKeptCount: number;
   sessionKeptIds: string[];
-  history: HistoryEntry[];
   totalKeptCount: number;
   totalTrashedCount: number;
 }
 
-export const DEFAULT_BATCH_SIZE = 50;
-export const BATCH_SIZE_OPTIONS = [25, 50, 100] as const;
-
 export function createInitialTriageState(
   totalKeptCount = 0,
   totalTrashedCount = 0,
-  batchSize = DEFAULT_BATCH_SIZE,
 ): TriageState {
   return {
-    batchSize,
-    batchNumber: 1,
-    batchReviewedCount: 0,
     queue: [],
+    lastKeptAsset: null,
+    folderReviewedCount: 0,
+    folderTrashedCount: 0,
+    folderKeptCount: 0,
     sessionKeptIds: [],
-    history: [],
     totalKeptCount,
     totalTrashedCount,
   };
@@ -82,8 +80,9 @@ export function swipeTopPhoto(state: TriageState, action: TriageAction): TriageS
     return {
       ...state,
       queue: rest,
-      history: [...state.history, { asset: top, action: 'trash' }],
-      batchReviewedCount: state.batchReviewedCount + 1,
+      lastKeptAsset: null,
+      folderReviewedCount: state.folderReviewedCount + 1,
+      folderTrashedCount: state.folderTrashedCount + 1,
       totalTrashedCount: state.totalTrashedCount + 1,
     };
   }
@@ -91,58 +90,71 @@ export function swipeTopPhoto(state: TriageState, action: TriageAction): TriageS
   return {
     ...state,
     queue: rest,
+    lastKeptAsset: top,
     sessionKeptIds: [...state.sessionKeptIds, top.id],
-    history: [...state.history, { asset: top, action: 'keep' }],
-    batchReviewedCount: state.batchReviewedCount + 1,
+    folderReviewedCount: state.folderReviewedCount + 1,
+    folderKeptCount: state.folderKeptCount + 1,
     totalKeptCount: state.totalKeptCount + 1,
   };
 }
 
-export function undoLastSwipe(state: TriageState): TriageState {
-  if (state.history.length === 0) return state;
-  const last = state.history[state.history.length - 1];
-  const nextHistory = state.history.slice(0, -1);
-
-  if (last.action === 'trash') {
-    return {
-      ...state,
-      queue: [last.asset, ...state.queue],
-      history: nextHistory,
-      batchReviewedCount: Math.max(0, state.batchReviewedCount - 1),
-      totalTrashedCount: Math.max(0, state.totalTrashedCount - 1),
-    };
-  }
+/**
+ * Only accidental Keep swipes can be undone inside Flick.
+ * Trashed items go straight to Android Recycle Bin and must be restored there.
+ */
+export function undoLastKeep(state: TriageState): TriageState {
+  const asset = state.lastKeptAsset;
+  if (!asset) return state;
 
   const nextSessionKept =
-    state.sessionKeptIds[state.sessionKeptIds.length - 1] === last.asset.id
+    state.sessionKeptIds[state.sessionKeptIds.length - 1] === asset.id
       ? state.sessionKeptIds.slice(0, -1)
-      : state.sessionKeptIds.filter((id) => id !== last.asset.id);
+      : state.sessionKeptIds.filter((id) => id !== asset.id);
 
   return {
     ...state,
-    queue: [last.asset, ...state.queue],
+    queue: [asset, ...state.queue],
+    lastKeptAsset: null,
     sessionKeptIds: nextSessionKept,
-    history: nextHistory,
-    batchReviewedCount: Math.max(0, state.batchReviewedCount - 1),
+    folderReviewedCount: Math.max(0, state.folderReviewedCount - 1),
+    folderKeptCount: Math.max(0, state.folderKeptCount - 1),
     totalKeptCount: Math.max(0, state.totalKeptCount - 1),
   };
 }
 
-export function getEffectiveBatchSize(state: TriageState, hasMoreAssets: boolean): number {
-  if (hasMoreAssets) return state.batchSize;
-  const availableInRoll = state.batchReviewedCount + state.queue.length;
-  return Math.max(1, Math.min(state.batchSize, availableInRoll));
+/**
+ * Restores a card to the deck only if Android's Trash confirmation dialog
+ * was cancelled before the item was moved to Recycle Bin.
+ */
+export function restoreCancelledTrash(
+  state: TriageState,
+  asset: PhotoAsset,
+): TriageState {
+  return {
+    ...state,
+    queue: [asset, ...state.queue],
+    folderReviewedCount: Math.max(0, state.folderReviewedCount - 1),
+    folderTrashedCount: Math.max(0, state.folderTrashedCount - 1),
+    totalTrashedCount: Math.max(0, state.totalTrashedCount - 1),
+  };
 }
 
-export function formatFrameTag(batchReviewedCount: number): string {
-  const frameNum = String(batchReviewedCount + 1).padStart(2, '0');
-  return `${frameNum}A`;
+export function formatFolderCounter(reviewedCount: number, totalCount: number): string {
+  if (totalCount <= 0) return '0 ITEMS';
+  const current = Math.min(reviewedCount + 1, totalCount);
+  return `${current.toLocaleString()} / ${totalCount.toLocaleString()}`;
 }
 
-export function formatFrameCounter(batchReviewedCount: number, batchSize: number): string {
-  const current = String(Math.min(batchReviewedCount + 1, batchSize)).padStart(3, '0');
-  const total = String(batchSize).padStart(3, '0');
-  return `FRAME ${current} / ${total}`;
+export function formatDuration(seconds?: number): string {
+  if (!seconds || seconds <= 0) return '';
+  const totalSec = Math.round(seconds);
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
 export function formatPhotoDate(timestampMs: number): string {
