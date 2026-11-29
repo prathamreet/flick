@@ -74,11 +74,12 @@ test('native trash module enforces MediaStore Trash security, parameterized SQL,
 
   // Only Recycle Bin APIs; zero permanent delete or restore commands
   assert.match(ktSrc, /MediaStore\.createTrashRequest\(/);
+  assert.match(ktSrc, /moveBatchToTrashAsync/);
   assert.equal(ktSrc.includes('createDeleteRequest'), false);
   assert.equal(ktSrc.includes('contentResolver.delete'), false);
   assert.equal(/createTrashRequest\([^)]*,\s*false\s*\)/.test(ktSrc), false);
   assert.equal(gallerySrc.includes('deleteAssetsAsync'), false);
-  assert.match(gallerySrc, /moveToTrashAsync/);
+  assert.match(gallerySrc, /moveBatchToTrashAsync/);
 
   // Android API guards, URI scheme validation, SQL parameterization, mutex & bounds
   assert.match(ktSrc, /Build\.VERSION_CODES\.R/);
@@ -158,6 +159,26 @@ test('withReleaseSigning targets release buildType without altering debug signin
   assert.equal(propMap['expo.webp.enabled'], 'false');
   assert.equal(propMap['android.enableShrinkResourcesInReleaseBuilds'], 'true');
   assert.equal(propMap['EX_DEV_CLIENT_NETWORK_INSPECTOR'], 'false');
+});
+
+test('app icon assets exist with crisp non-template dimensions and withBrandSplash configures darkroom splash', () => {
+  for (const rel of [
+    'assets/icon.png',
+    'assets/android-icon-foreground.png',
+    'assets/android-icon-background.png',
+    'assets/android-icon-monochrome.png',
+    'assets/splash-icon.png',
+    'assets/favicon.png',
+  ]) {
+    const stat = fs.statSync(path.join(rootDir, rel));
+    assert.ok(stat.size > 400, `Expected valid PNG at ${rel}`);
+  }
+  const splashPlugin = fs.readFileSync(
+    path.join(rootDir, 'plugins', 'withBrandSplash.js'),
+    'utf8',
+  );
+  assert.match(splashPlugin, /#141413/);
+  assert.match(splashPlugin, /flick_splash_mark/);
 });
 
 test('source files avoid barrel icon imports and legacy batch size settings', () => {
