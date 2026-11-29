@@ -4,6 +4,7 @@ import {
   FlatList,
   Platform,
   Pressable,
+  RefreshControl,
   StyleSheet,
   Text,
   TextInput,
@@ -15,14 +16,19 @@ import { ScopeOption } from '../triageEngine';
 interface FolderBrowserProps {
   palette: ContactSheetPalette;
   isDemoMode: boolean;
+  isLimitedAccess?: boolean;
   canBrowseSystemFolder: boolean;
   scopes: ScopeOption[];
   selectedScopeId: string;
   doneFolderIds?: ReadonlySet<string>;
   bucketCount: number;
+  refreshing?: boolean;
+  onRefresh?: () => void;
   onSelectFolder: (scope: ScopeOption) => void;
   onToggleFolderDone: (folderId: string) => void;
   onBrowseSystemFolder: () => void;
+  onManageLimitedAccess?: () => void;
+  onRequestRealLibrary?: () => void;
   onOpenBucket: () => void;
   onOpenSettings: () => void;
 }
@@ -53,14 +59,19 @@ function formatBreakdown(scope: ScopeOption): string {
 export function FolderBrowser({
   palette,
   isDemoMode,
+  isLimitedAccess = false,
   canBrowseSystemFolder,
   scopes,
   selectedScopeId,
   doneFolderIds,
   bucketCount,
+  refreshing = false,
+  onRefresh,
   onSelectFolder,
   onToggleFolderDone,
   onBrowseSystemFolder,
+  onManageLimitedAccess,
+  onRequestRealLibrary,
   onOpenBucket,
   onOpenSettings,
 }: FolderBrowserProps) {
@@ -174,6 +185,46 @@ export function FolderBrowser({
         Choose a folder to clean. Left swipe adds items to your Trash Bucket — tap the top Bin anytime to move all to Android Recycle Bin.
       </Text>
 
+      {isDemoMode && Platform.OS !== 'web' && onRequestRealLibrary ? (
+        <Pressable
+          onPress={onRequestRealLibrary}
+          style={[
+            styles.noticeBanner,
+            {
+              backgroundColor: palette.surfaceElevated,
+              borderColor: palette.outline,
+            },
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel="Grant real gallery access instead of sample folders"
+        >
+          <Ionicons name="images-outline" size={18} color={palette.ink} />
+          <Text style={[styles.noticeText, { color: palette.ink }]}>
+            Previewing sample folders. Tap to open your real device gallery.
+          </Text>
+          <Ionicons name="chevron-forward" size={16} color={palette.inkMuted} />
+        </Pressable>
+      ) : isLimitedAccess && onManageLimitedAccess ? (
+        <Pressable
+          onPress={onManageLimitedAccess}
+          style={[
+            styles.noticeBanner,
+            {
+              backgroundColor: palette.surfaceElevated,
+              borderColor: palette.outline,
+            },
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel="Manage selected photos and videos access"
+        >
+          <Ionicons name="shield-checkmark-outline" size={18} color={palette.ink} />
+          <Text style={[styles.noticeText, { color: palette.ink }]}>
+            Limited gallery access active — tap to allow more photos & videos.
+          </Text>
+          <Ionicons name="chevron-forward" size={16} color={palette.inkMuted} />
+        </Pressable>
+      ) : null}
+
       {Platform.OS === 'android' && canBrowseSystemFolder ? (
         <Pressable
           onPress={onBrowseSystemFolder}
@@ -244,6 +295,15 @@ export function FolderBrowser({
         keyExtractor={(item) => item.key}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.listContent}
+        refreshControl={
+          onRefresh ? (
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={onRefresh}
+              tintColor={palette.ink}
+            />
+          ) : undefined
+        }
         ListEmptyComponent={
           <View style={styles.emptyWrap}>
             <Text style={[styles.emptyText, { color: palette.inkMuted }]}>
@@ -420,6 +480,22 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 19,
   },
+  noticeBanner: {
+    minHeight: TOUCH_MIN,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    paddingHorizontal: SPACING.md,
+    paddingVertical: SPACING.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+  },
+  noticeText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '600',
+    lineHeight: 18,
+  },
   browseCard: {
     minHeight: 64,
     borderRadius: RADII.md,
@@ -449,7 +525,7 @@ const styles = StyleSheet.create({
     fontSize: 12,
   },
   searchBox: {
-    minHeight: 44,
+    minHeight: TOUCH_MIN,
     borderRadius: RADII.md,
     borderWidth: 1,
     paddingHorizontal: SPACING.md,
