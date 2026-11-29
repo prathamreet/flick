@@ -1,8 +1,15 @@
-const { withAppBuildGradle, withGradleProperties } = require('expo/config-plugins');
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  withAppBuildGradle,
+  withDangerousMod,
+  withGradleProperties,
+} = require('expo/config-plugins');
 
 /**
- * Configures Android release signing from CI environment variables and trims
- * unused Fresco GIF/WebP decoders so release APKs stay small and updatable.
+ * Configures Android release signing from CI environment variables, strips
+ * SYSTEM_ALERT_WINDOW from release manifests, and trims unused Fresco
+ * GIF/WebP decoders so release APKs stay minimal and updatable.
  */
 module.exports = function withReleaseSigning(config) {
   config = withGradleProperties(config, (mod) => {
@@ -21,6 +28,24 @@ module.exports = function withReleaseSigning(config) {
     mod.modResults = items;
     return mod;
   });
+
+  config = withDangerousMod(config, [
+    'android',
+    async (mod) => {
+      const releaseDir = path.join(
+        mod.modRequest.platformProjectRoot,
+        'app',
+        'src',
+        'release',
+      );
+      fs.mkdirSync(releaseDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(releaseDir, 'AndroidManifest.xml'),
+        `<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">\n  <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" tools:node="remove"/>\n</manifest>\n`,
+      );
+      return mod;
+    },
+  ]);
 
   return withAppBuildGradle(config, (mod) => {
     let contents = mod.modResults.contents;
