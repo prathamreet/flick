@@ -5,7 +5,7 @@ import {
   appendUniqueAssets,
   createInitialTriageState,
   swipeTopPhoto,
-  undoLastSwipe,
+  undoLastKeep,
 } from '../src/triageEngine.ts';
 
 function makeBatch(startIndex, count) {
@@ -18,23 +18,24 @@ function makeBatch(startIndex, count) {
       width: 3000,
       height: 4000,
       creationTime: 1794643200000 - num * 1000,
+      mediaType: num % 5 === 0 ? 'video' : 'photo',
     };
   });
 }
 
-test('performance: 10,000-photo instant-trash triage with pagination and undo stays fast and bounded', () => {
-  const TOTAL_PHOTOS = 10000;
+test('performance: 10,000-item instant-trash triage with pagination and keep-undo stays fast and bounded', () => {
+  const TOTAL_ITEMS = 10000;
   const PAGE_SIZE = 60;
 
   const skippedIds = new Set();
-  let state = createInitialTriageState(0, 0, 50);
+  let state = createInitialTriageState(0, 0);
   let cursor = 0;
 
   const startMs = performance.now();
 
-  while (cursor < TOTAL_PHOTOS || state.queue.length > 0) {
-    if (state.queue.length < 20 && cursor < TOTAL_PHOTOS) {
-      const page = makeBatch(cursor, Math.min(PAGE_SIZE, TOTAL_PHOTOS - cursor));
+  while (cursor < TOTAL_ITEMS || state.queue.length > 0) {
+    if (state.queue.length < 20 && cursor < TOTAL_ITEMS) {
+      const page = makeBatch(cursor, Math.min(PAGE_SIZE, TOTAL_ITEMS - cursor));
       cursor += page.length;
       state = {
         ...state,
@@ -44,17 +45,15 @@ test('performance: 10,000-photo instant-trash triage with pagination and undo st
 
     if (state.queue.length === 0) break;
 
-    // Instant-trash flow: trash 1 in 3, keep the rest, periodic undo
-    const i = state.batchReviewedCount;
+    const i = state.folderReviewedCount;
     const action = i % 3 === 0 ? 'trash' : 'keep';
     state = swipeTopPhoto(state, action);
 
-    if (i % 10 === 5 && state.history.length > 0) {
-      state = undoLastSwipe(state);
-      state = swipeTopPhoto(state, action);
+    if (action === 'keep' && i % 10 === 5) {
+      state = undoLastKeep(state);
+      state = swipeTopPhoto(state, 'keep');
     }
 
-    // Archive kept IDs when queue runs low to simulate skipIds growth
     if (state.sessionKeptIds.length > 100) {
       for (const id of state.sessionKeptIds) skippedIds.add(id);
       state = { ...state, sessionKeptIds: [] };
@@ -64,21 +63,19 @@ test('performance: 10,000-photo instant-trash triage with pagination and undo st
   const elapsedMs = performance.now() - startMs;
   const totalProcessed = state.totalKeptCount + state.totalTrashedCount;
 
-  assert.ok(totalProcessed >= TOTAL_PHOTOS * 0.99, `Expected ~${TOTAL_PHOTOS} processed, got ${totalProcessed}`);
+  assert.equal(totalProcessed, TOTAL_ITEMS);
   assert.equal(state.queue.length, 0);
-  // 10,000 swipes + 1,000 undos should easily run in under 250ms
   assert.ok(
     elapsedMs < 250,
     `Expected 10k triage simulation < 250ms, took ${elapsedMs.toFixed(2)}ms`,
   );
 
-  // Check serialized persistence payload footprint
   const payload = JSON.stringify({
     sessionKeptIds: state.sessionKeptIds,
     totalKeptCount: state.totalKeptCount,
     totalTrashedCount: state.totalTrashedCount,
-    batchSize: 50,
     sortOrder: 'newest',
+    mediaFilter: 'all',
     themePreference: 'system',
   });
   const payloadKB = Buffer.byteLength(payload, 'utf8') / 1024;
@@ -87,6 +84,6 @@ test('performance: 10,000-photo instant-trash triage with pagination and undo st
     `Expected persisted progress JSON < 200KB, got ${payloadKB.toFixed(1)}KB`,
   );
   console.log(
-    `10k triage perf: ${elapsedMs.toFixed(2)}ms total (${(elapsedMs / TOTAL_PHOTOS).toFixed(4)}ms/photo), persistence payload ${payloadKB.toFixed(1)}KB`,
+    `10k triage perf: ${elapsedMs.toFixed(2)}ms total (${(elapsedMs / TOTAL_ITEMS).toFixed(4)}ms/item), persistence payload ${payloadKB.toFixed(1)}KB`,
   );
 });
