@@ -277,30 +277,54 @@ export const SwipeCard = React.memo(
               />
 
               {isVideo ? (
-                <Pressable
-                  onPress={() => onPlayVideo?.(asset)}
-                  hitSlop={8}
-                  style={[
-                    styles.mediaBadge,
-                    { backgroundColor: palette.frameBadgeBg },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityLabel="Play video in system player"
-                >
-                  <Ionicons
-                    name="play"
-                    size={12}
-                    color={palette.frameBadgeInk}
-                  />
-                  <Text
+                onPlayVideo ? (
+                  <Pressable
+                    onPress={() => onPlayVideo(asset)}
+                    hitSlop={8}
                     style={[
-                      styles.mediaBadgeText,
-                      { color: palette.frameBadgeInk },
+                      styles.mediaBadge,
+                      { backgroundColor: palette.frameBadgeBg },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Play video in system player"
+                  >
+                    <Ionicons
+                      name="play"
+                      size={12}
+                      color={palette.frameBadgeInk}
+                    />
+                    <Text
+                      style={[
+                        styles.mediaBadgeText,
+                        { color: palette.frameBadgeInk },
+                      ]}
+                    >
+                      {durationLabel ? `VIDEO · ${durationLabel}` : 'VIDEO'}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <View
+                    pointerEvents="none"
+                    style={[
+                      styles.mediaBadge,
+                      { backgroundColor: palette.frameBadgeBg },
                     ]}
                   >
-                    {durationLabel ? `VIDEO · ${durationLabel}` : 'VIDEO'}
-                  </Text>
-                </Pressable>
+                    <Ionicons
+                      name="videocam"
+                      size={12}
+                      color={palette.frameBadgeInk}
+                    />
+                    <Text
+                      style={[
+                        styles.mediaBadgeText,
+                        { color: palette.frameBadgeInk },
+                      ]}
+                    >
+                      {durationLabel ? `VIDEO · ${durationLabel}` : 'VIDEO'}
+                    </Text>
+                  </View>
+                )
               ) : null}
 
               <Animated.View
