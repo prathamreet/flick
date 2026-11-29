@@ -3,61 +3,75 @@ import test from 'node:test';
 import {
   appendUniqueAssets,
   createInitialTriageState,
-  formatFrameCounter,
-  formatFrameTag,
-  getEffectiveBatchSize,
+  formatDuration,
+  formatFolderCounter,
+  restoreCancelledTrash,
   swipeTopPhoto,
-  undoLastSwipe,
+  undoLastKeep,
 } from '../src/triageEngine.ts';
 
 function makeAssets(count, prefix = 'a') {
   return Array.from({ length: count }, (_, i) => ({
     id: `${prefix}-${i + 1}`,
-    uri: `file:///${prefix}-${i + 1}.jpg`,
+    uri: `content://media/external/images/media/${i + 1}`,
     filename: `IMG_${1000 + i}.JPG`,
     width: 1080,
     height: 1440,
     creationTime: 1794643200000 - i * 1000,
+    mediaType: 'photo',
   }));
 }
 
-test('left swipe trashes immediately, right keeps, undo restores cleanly', () => {
-  let state = createInitialTriageState(0, 0, 50);
+test('left swipe trashes immediately and clears undo; only Keep can be undone', () => {
+  let state = createInitialTriageState(0, 0);
   state = { ...state, queue: makeAssets(3) };
 
-  // Left swipe → trash
-  state = swipeTopPhoto(state, 'trash');
-  assert.equal(state.queue.length, 2);
-  assert.equal(state.totalTrashedCount, 1);
-  assert.equal(state.history[0].action, 'trash');
-  assert.equal(state.history[0].asset.id, 'a-1');
-  assert.equal(state.batchReviewedCount, 1);
-
-  // Right swipe → keep
+  // Right swipe -> keep, undo available
   state = swipeTopPhoto(state, 'keep');
-  assert.equal(state.queue.length, 1);
-  assert.deepEqual(state.sessionKeptIds, ['a-2']);
+  assert.equal(state.queue.length, 2);
+  assert.equal(state.lastKeptAsset?.id, 'a-1');
+  assert.deepEqual(state.sessionKeptIds, ['a-1']);
   assert.equal(state.totalKeptCount, 1);
-  assert.equal(state.batchReviewedCount, 2);
+  assert.equal(state.folderKeptCount, 1);
+  assert.equal(state.folderReviewedCount, 1);
 
-  // Undo keep
-  state = undoLastSwipe(state);
-  assert.equal(state.queue[0].id, 'a-2');
+  // Undo keep restores a-1
+  state = undoLastKeep(state);
+  assert.equal(state.queue[0].id, 'a-1');
+  assert.equal(state.lastKeptAsset, null);
   assert.deepEqual(state.sessionKeptIds, []);
   assert.equal(state.totalKeptCount, 0);
-  assert.equal(state.batchReviewedCount, 1);
+  assert.equal(state.folderReviewedCount, 0);
 
-  // Undo trash → photo back in queue, count decremented
-  state = undoLastSwipe(state);
-  assert.equal(state.queue[0].id, 'a-1');
-  assert.equal(state.totalTrashedCount, 0);
-  assert.equal(state.batchReviewedCount, 0);
+  // Keep a-1, then left swipe trash a-2 -> undo MUST NOT restore trashed item or prior keep
+  state = swipeTopPhoto(state, 'keep');
+  state = swipeTopPhoto(state, 'trash');
+  assert.equal(state.queue.length, 1);
+  assert.equal(state.queue[0].id, 'a-3');
+  assert.equal(state.totalTrashedCount, 1);
+  assert.equal(state.folderTrashedCount, 1);
+  assert.equal(state.lastKeptAsset, null);
+
+  const afterUndo = undoLastKeep(state);
+  assert.equal(afterUndo, state);
+  assert.equal(afterUndo.totalTrashedCount, 1);
 });
 
-test('undo on empty history is a no-op', () => {
-  const state = createInitialTriageState(0, 0, 50);
-  const after = undoLastSwipe(state);
-  assert.equal(after, state);
+test('restoreCancelledTrash only restores card when system trash prompt is cancelled', () => {
+  let state = createInitialTriageState(2, 5);
+  const assets = makeAssets(2);
+  state = { ...state, queue: assets };
+
+  const target = assets[0];
+  state = swipeTopPhoto(state, 'trash');
+  assert.equal(state.totalTrashedCount, 6);
+  assert.equal(state.queue.length, 1);
+
+  state = restoreCancelledTrash(state, target);
+  assert.equal(state.queue[0].id, target.id);
+  assert.equal(state.totalTrashedCount, 5);
+  assert.equal(state.folderTrashedCount, 0);
+  assert.equal(state.folderReviewedCount, 0);
 });
 
 test('appendUniqueAssets skips already triaged or queued IDs across pages', () => {
@@ -72,28 +86,12 @@ test('appendUniqueAssets skips already triaged or queued IDs across pages', () =
   );
 });
 
-test('frame tags, counters, and effective batch size format accurately', () => {
-  assert.equal(formatFrameTag(0), '01A');
-  assert.equal(formatFrameTag(13), '14A');
-  assert.equal(formatFrameCounter(13, 50), 'FRAME 014 / 050');
-
-  const smallRoll = {
-    ...createInitialTriageState(0, 0, 50),
-    queue: makeAssets(12),
-  };
-  assert.equal(getEffectiveBatchSize(smallRoll, false), 12);
-  assert.equal(getEffectiveBatchSize(smallRoll, true), 50);
-});
-
-test('totalTrashedCount and totalKeptCount are independent', () => {
-  let state = createInitialTriageState(5, 3, 50);
-  state = { ...state, queue: makeAssets(2) };
-
-  state = swipeTopPhoto(state, 'trash');
-  assert.equal(state.totalTrashedCount, 4);
-  assert.equal(state.totalKeptCount, 5);
-
-  state = swipeTopPhoto(state, 'keep');
-  assert.equal(state.totalKeptCount, 6);
-  assert.equal(state.totalTrashedCount, 4);
+test('folder counters and video durations format cleanly', () => {
+  assert.equal(formatFolderCounter(0, 142), '1 / 142');
+  assert.equal(formatFolderCounter(13, 142), '14 / 142');
+  assert.equal(formatFolderCounter(0, 0), '0 ITEMS');
+  assert.equal(formatDuration(14), '0:14');
+  assert.equal(formatDuration(75), '1:15');
+  assert.equal(formatDuration(3661), '1:01:01');
+  assert.equal(formatDuration(0), '');
 });
