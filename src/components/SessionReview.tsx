@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   BackHandler,
@@ -16,6 +16,79 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ContactSheetPalette, RADII, SPACING, TOUCH_MIN } from '../theme';
 import { formatPhotoDate, PhotoAsset } from '../triageEngine';
 
+interface ReviewCellProps {
+  item: PhotoAsset;
+  index: number;
+  isRescued: boolean;
+  palette: ContactSheetPalette;
+  onToggle: (id: string) => void;
+  onInspect: (asset: PhotoAsset) => void;
+}
+
+const ReviewCell = memo(function ReviewCell({
+  item,
+  index,
+  isRescued,
+  palette,
+  onToggle,
+  onInspect,
+}: ReviewCellProps) {
+  return (
+    <Pressable
+      onPress={() => onToggle(item.id)}
+      onLongPress={() => onInspect(item)}
+      delayLongPress={240}
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked: !isRescued }}
+      accessibilityLabel={`${item.filename}, ${
+        isRescued ? 'rescued to keep' : 'marked to delete'
+      }`}
+      style={[
+        styles.cell,
+        {
+          backgroundColor: palette.surfaceElevated,
+          borderColor: isRescued ? palette.keep : palette.toss,
+          opacity: isRescued ? 0.62 : 1,
+        },
+      ]}
+    >
+      <Image
+        source={typeof item.uri === 'string' ? { uri: item.uri } : item.uri}
+        recyclingKey={item.id}
+        style={styles.thumb}
+        contentFit="cover"
+        cachePolicy="memory-disk"
+        decodeFormat="rgb"
+      />
+      <View
+        style={[
+          styles.cellIndex,
+          { backgroundColor: palette.frameBadgeBg },
+        ]}
+      >
+        <Text style={[styles.cellIndexText, { color: palette.frameBadgeInk }]}>
+          {String(index + 1).padStart(2, '0')}
+        </Text>
+      </View>
+
+      <View
+        style={[
+          styles.statusChip,
+          {
+            backgroundColor: isRescued ? palette.keepFilled : palette.tossFilled,
+          },
+        ]}
+      >
+        <Ionicons
+          name={isRescued ? 'checkmark' : 'trash-outline'}
+          size={13}
+          color="#FFFFFF"
+        />
+      </View>
+    </Pressable>
+  );
+});
+
 interface SessionReviewProps {
   palette: ContactSheetPalette;
   batchNumber: number;
@@ -30,7 +103,7 @@ interface SessionReviewProps {
   onReturnToDeck: () => void;
 }
 
-export function SessionReview({
+export const SessionReview = memo(function SessionReview({
   palette,
   batchNumber,
   markedAssets,
@@ -66,6 +139,22 @@ export function SessionReview({
     });
     return () => sub.remove();
   }, [canReturnToDeck, inspectAsset, isDeleting, onReturnToDeck]);
+
+  const keyExtractor = useCallback((item: PhotoAsset) => item.id, []);
+
+  const renderCell = useCallback(
+    ({ item, index }: { item: PhotoAsset; index: number }) => (
+      <ReviewCell
+        item={item}
+        index={index}
+        isRescued={rescuedSet.has(item.id)}
+        palette={palette}
+        onToggle={onToggleRescue}
+        onInspect={setInspectAsset}
+      />
+    ),
+    [onToggleRescue, palette, rescuedSet],
+  );
 
   const rollLabel = String(batchNumber).padStart(2, '0');
 
@@ -128,75 +217,16 @@ export function SessionReview({
       ) : (
         <FlatList
           data={markedAssets}
-          keyExtractor={(item) => item.id}
+          keyExtractor={keyExtractor}
           numColumns={3}
           initialNumToRender={15}
-          maxToRenderPerBatch={12}
+          maxToRenderPerBatch={9}
           windowSize={5}
           removeClippedSubviews={Platform.OS === 'android'}
           contentContainerStyle={styles.grid}
           columnWrapperStyle={styles.gridRow}
           showsVerticalScrollIndicator={false}
-          renderItem={({ item, index }) => {
-            const isRescued = rescuedSet.has(item.id);
-            return (
-              <Pressable
-                onPress={() => onToggleRescue(item.id)}
-                onLongPress={() => setInspectAsset(item)}
-                delayLongPress={240}
-                accessibilityRole="checkbox"
-                accessibilityState={{ checked: !isRescued }}
-                accessibilityLabel={`${item.filename}, ${
-                  isRescued ? 'rescued to keep' : 'marked to delete'
-                }`}
-                style={[
-                  styles.cell,
-                  {
-                    backgroundColor: palette.surfaceElevated,
-                    borderColor: isRescued ? palette.keep : palette.toss,
-                    opacity: isRescued ? 0.62 : 1,
-                  },
-                ]}
-              >
-                <Image
-                  source={typeof item.uri === 'string' ? { uri: item.uri } : item.uri}
-                  recyclingKey={item.id}
-                  style={styles.thumb}
-                  contentFit="cover"
-                  cachePolicy="memory-disk"
-                />
-                <View
-                  style={[
-                    styles.cellIndex,
-                    { backgroundColor: palette.frameBadgeBg },
-                  ]}
-                >
-                  <Text
-                    style={[styles.cellIndexText, { color: palette.frameBadgeInk }]}
-                  >
-                    {String(index + 1).padStart(2, '0')}
-                  </Text>
-                </View>
-
-                <View
-                  style={[
-                    styles.statusChip,
-                    {
-                      backgroundColor: isRescued
-                        ? palette.keepFilled
-                        : palette.tossFilled,
-                    },
-                  ]}
-                >
-                  <Ionicons
-                    name={isRescued ? 'checkmark' : 'trash-outline'}
-                    size={13}
-                    color="#FFFFFF"
-                  />
-                </View>
-              </Pressable>
-            );
-          }}
+          renderItem={renderCell}
         />
       )}
 
@@ -352,7 +382,7 @@ export function SessionReview({
       </Modal>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   container: {
