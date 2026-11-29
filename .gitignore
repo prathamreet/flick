@@ -1,0 +1,52 @@
+# Dependencies
+node_modules/
+
+# Expo & Metro
+.expo/
+dist/
+web-build/
+.metro-health-check*
+expo-env.d.ts
+
+# Generated native folders
+/ios
+/android
+
+# Build outputs & signing secrets (never commit keystores or APKs)
+build-output/
+*.apk
+*.aab
+*.jks
+*.keystore
+*.p8
+*.p12
+*.key
+*.pem
+*.mobileprovision
+
+# Native / build caches
+.kotlin/
+*.orig.*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+*.tsbuildinfo
+
+# Local env & temp files
+.env
+.env*.local
+*.tmp
+.DS_Store
+Thumbs.db
+
+# AI agent skills, tooling, and scratch directories
+GEMINI.md
+AGENTS.md
+.agents/
+.agent/
+.claude/
+.cursor/
+.codex/
+.gemini/
+.impeccable/
+scratchpad/
