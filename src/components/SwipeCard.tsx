@@ -40,7 +40,8 @@ interface SwipeCardProps {
 const SWIPE_THRESHOLD = 105;
 const VELOCITY_THRESHOLD = 0.6;
 
-export const SwipeCard = forwardRef<SwipeCardHandle, SwipeCardProps>(
+export const SwipeCard = React.memo(
+  forwardRef<SwipeCardHandle, SwipeCardProps>(
   ({ asset, nextAsset, frameTag, palette, onSwipe }, ref) => {
     const { width: screenWidth } = useWindowDimensions();
     const flyDistanceRef = useRef(Math.max(screenWidth * 1.25, 480));
@@ -177,12 +178,31 @@ export const SwipeCard = forwardRef<SwipeCardHandle, SwipeCardProps>(
       extrapolate: 'clamp',
     });
 
-    const dims = formatDimensions(asset.width, asset.height);
-    const dateLabel = formatPhotoDate(asset.creationTime);
+    const dims = useMemo(
+      () => formatDimensions(asset.width, asset.height),
+      [asset.height, asset.width],
+    );
+    const dateLabel = useMemo(
+      () => formatPhotoDate(asset.creationTime),
+      [asset.creationTime],
+    );
+    const assetSource = useMemo(
+      () => (typeof asset.uri === 'string' ? { uri: asset.uri } : asset.uri),
+      [asset.uri],
+    );
+    const nextAssetSource = useMemo(
+      () =>
+        nextAsset
+          ? typeof nextAsset.uri === 'string'
+            ? { uri: nextAsset.uri }
+            : nextAsset.uri
+          : undefined,
+      [nextAsset],
+    );
 
     return (
       <View style={styles.stackContainer}>
-        {nextAsset ? (
+        {nextAsset && nextAssetSource ? (
           <Animated.View
             pointerEvents="none"
             style={[
@@ -197,15 +217,13 @@ export const SwipeCard = forwardRef<SwipeCardHandle, SwipeCardProps>(
           >
             <View style={[styles.photoFrame, { backgroundColor: palette.background }]}>
               <Image
-                source={
-                  typeof nextAsset.uri === 'string'
-                    ? { uri: nextAsset.uri }
-                    : nextAsset.uri
-                }
+                source={nextAssetSource}
                 recyclingKey={nextAsset.id}
                 style={styles.image}
                 contentFit="cover"
                 cachePolicy="memory-disk"
+                decodeFormat="rgb"
+                priority="low"
               />
             </View>
             <View style={styles.metaRow}>
@@ -241,11 +259,12 @@ export const SwipeCard = forwardRef<SwipeCardHandle, SwipeCardProps>(
             accessibilityLabel={`Photo ${asset.filename}. Tap to toggle full frame or fill.`}
           >
             <Image
-              source={typeof asset.uri === 'string' ? { uri: asset.uri } : asset.uri}
+              source={assetSource}
               recyclingKey={asset.id}
               style={styles.image}
               contentFit={containMode ? 'contain' : 'cover'}
               cachePolicy="memory-disk"
+              priority="high"
               transition={reduceMotionRef.current ? 0 : 90}
             />
 
@@ -318,6 +337,7 @@ export const SwipeCard = forwardRef<SwipeCardHandle, SwipeCardProps>(
       </View>
     );
   },
+  ),
 );
 
 SwipeCard.displayName = 'SwipeCard';
