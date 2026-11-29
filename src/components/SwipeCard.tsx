@@ -4,6 +4,7 @@ import React, {
   forwardRef,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -51,6 +52,7 @@ export const SwipeCard = React.memo(
 
       const pan = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
       const [containMode, setContainMode] = useState(false);
+      const [loadError, setLoadError] = useState(false);
       const isAnimatingOut = useRef(false);
       const reduceMotionRef = useRef(false);
       const onSwipeRef = useRef(onSwipe);
@@ -73,10 +75,11 @@ export const SwipeCard = React.memo(
         };
       }, []);
 
-      useEffect(() => {
+      useLayoutEffect(() => {
         isAnimatingOut.current = false;
         pan.setValue({ x: 0, y: 0 });
         setContainMode(false);
+        setLoadError(false);
       }, [asset.id, pan]);
 
       const commitOut = (action: TriageAction) => {
@@ -99,6 +102,7 @@ export const SwipeCard = React.memo(
             onSwipeRef.current(action);
           } else {
             isAnimatingOut.current = false;
+            pan.setValue({ x: 0, y: 0 });
           }
         });
       };
@@ -207,6 +211,16 @@ export const SwipeCard = React.memo(
       );
 
       const isVideo = asset.mediaType === 'video';
+      const assetCachePolicy =
+        typeof asset.uri === 'string' && asset.uri.startsWith('content://')
+          ? 'memory'
+          : 'memory-disk';
+      const nextCachePolicy =
+        nextAsset &&
+        typeof nextAsset.uri === 'string' &&
+        nextAsset.uri.startsWith('content://')
+          ? 'memory'
+          : 'memory-disk';
 
       return (
         <View style={styles.stackContainer}>
@@ -229,8 +243,7 @@ export const SwipeCard = React.memo(
                   recyclingKey={nextAsset.id}
                   style={styles.image}
                   contentFit="cover"
-                  cachePolicy="memory-disk"
-                  decodeFormat="rgb"
+                  cachePolicy={nextCachePolicy}
                   priority="low"
                 />
               </View>
@@ -266,23 +279,41 @@ export const SwipeCard = React.memo(
               accessibilityRole="imagebutton"
               accessibilityLabel={`${isVideo ? 'Video' : 'Photo'} ${asset.filename}. Tap to toggle fit.`}
             >
-              <Image
-                source={assetSource}
-                recyclingKey={asset.id}
-                style={styles.image}
-                contentFit={containMode ? 'contain' : 'cover'}
-                cachePolicy="memory-disk"
-                priority="high"
-                transition={reduceMotionRef.current ? 0 : 90}
-              />
+              {loadError ? (
+                <View style={styles.errorFallback}>
+                  <Ionicons
+                    name={isVideo ? 'videocam-off-outline' : 'image-outline'}
+                    size={40}
+                    color={palette.inkMuted}
+                  />
+                  <Text style={[styles.errorTitle, { color: palette.ink }]}>
+                    Preview unavailable
+                  </Text>
+                  <Text style={[styles.errorBody, { color: palette.inkMuted }]}>
+                    File may be missing, damaged, or in an unsupported format.
+                  </Text>
+                </View>
+              ) : (
+                <Image
+                  source={assetSource}
+                  recyclingKey={asset.id}
+                  style={styles.image}
+                  contentFit={containMode ? 'contain' : 'cover'}
+                  cachePolicy={assetCachePolicy}
+                  priority="high"
+                  transition={reduceMotionRef.current ? 0 : 90}
+                  onError={() => setLoadError(true)}
+                />
+              )}
 
               {isVideo ? (
                 onPlayVideo ? (
                   <Pressable
                     onPress={() => onPlayVideo(asset)}
-                    hitSlop={8}
+                    hitSlop={12}
                     style={[
                       styles.mediaBadge,
+                      styles.mediaBadgeInteractive,
                       { backgroundColor: palette.frameBadgeBg },
                     ]}
                     accessibilityRole="button"
@@ -416,6 +447,24 @@ const styles = StyleSheet.create({
     width: '100%',
     height: '100%',
   },
+  errorFallback: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    padding: SPACING.xl,
+    gap: SPACING.sm,
+  },
+  errorTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    textAlign: 'center',
+  },
+  errorBody: {
+    fontSize: 13,
+    lineHeight: 19,
+    textAlign: 'center',
+    maxWidth: 260,
+  },
   mediaBadge: {
     position: 'absolute',
     top: SPACING.md,
@@ -426,6 +475,10 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
+  },
+  mediaBadgeInteractive: {
+    minHeight: 32,
+    paddingHorizontal: SPACING.md,
   },
   mediaBadgeText: {
     fontSize: 11,
