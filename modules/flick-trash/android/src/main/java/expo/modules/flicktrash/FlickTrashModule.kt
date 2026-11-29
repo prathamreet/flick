@@ -135,36 +135,20 @@ class FlickTrashModule : Module() {
     }
 
     AsyncFunction("moveToTrashAsync") Coroutine { assetId: String ->
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-        return@Coroutine "unsupported"
+      val res = trashBatchInternal(listOf(assetId))
+      val status = res.getString("status") ?: "cancelled"
+      val trashed = res.getStringArrayList("trashedIds") ?: arrayListOf()
+      val notFound = res.getStringArrayList("notFoundIds") ?: arrayListOf()
+      when {
+        status == "unsupported" -> "unsupported"
+        trashed.isNotEmpty() -> "trashed"
+        notFound.isNotEmpty() -> "not_found"
+        else -> "cancelled"
       }
+    }
 
-      val mediaUri = withContext(Dispatchers.IO) {
-        resolveMediaUri(assetId)
-      } ?: return@Coroutine "not_found"
-
-      // Android 12+ with MANAGE_MEDIA special access lets us mark IS_TRASHED = 1 immediately
-      // without per-item popups. Otherwise fall through cleanly to system createTrashRequest.
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && MediaStore.canManageMedia(context)) {
-        val updatedSilently = withContext(Dispatchers.IO) {
-          try {
-            val values = ContentValues().apply {
-              put(MediaStore.MediaColumns.IS_TRASHED, 1)
-            }
-            context.contentResolver.update(mediaUri, values, null, null) > 0
-          } catch (_: Exception) {
-            false
-          }
-        }
-        if (updatedSilently) {
-          return@Coroutine "trashed"
-        }
-      }
-
-      val accepted = launcherMutex.withLock {
-        trashLauncher.launch(TrashContractInput(listOf(mediaUri.toString())))
-      }
-      if (accepted) "trashed" else "cancelled"
+    AsyncFunction("moveBatchToTrashAsync") Coroutine { assetIds: List<String> ->
+      trashBatchInternal(assetIds)
     }
 
     AsyncFunction("getMediaFoldersAsync") Coroutine { mediaFilter: String ->
@@ -193,6 +177,95 @@ class FlickTrashModule : Module() {
           afterId = afterId.toLong()
         )
       }
+    }
+  }
+
+  private suspend fun trashBatchInternal(assetIds: List<String>): Bundle {
+    val trashedIds = ArrayList<String>()
+    val notFoundIds = ArrayList<String>()
+
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+      return Bundle().apply {
+        putString("status", "unsupported")
+        putStringArrayList("trashedIds", trashedIds)
+        putStringArrayList("notFoundIds", notFoundIds)
+      }
+    }
+
+    if (assetIds.isEmpty()) {
+      return Bundle().apply {
+        putString("status", "trashed")
+        putStringArrayList("trashedIds", trashedIds)
+        putStringArrayList("notFoundIds", notFoundIds)
+      }
+    }
+
+    val resolvedPairs = withContext(Dispatchers.IO) {
+      resolveMediaUris(assetIds, notFoundIds)
+    }
+
+    if (resolvedPairs.isEmpty()) {
+      return Bundle().apply {
+        putString("status", "trashed")
+        putStringArrayList("trashedIds", trashedIds)
+        putStringArrayList("notFoundIds", notFoundIds)
+      }
+    }
+
+    var remainingPairs = resolvedPairs
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && MediaStore.canManageMedia(context)) {
+      val needsPrompt = ArrayList<Pair<String, Uri>>()
+      withContext(Dispatchers.IO) {
+        val values = ContentValues().apply {
+          put(MediaStore.MediaColumns.IS_TRASHED, 1)
+        }
+        for (pair in remainingPairs) {
+          val ok = try {
+            context.contentResolver.update(pair.second, values, null, null) > 0
+          } catch (_: Exception) {
+            false
+          }
+          if (ok) {
+            trashedIds.add(pair.first)
+          } else {
+            needsPrompt.add(pair)
+          }
+        }
+      }
+      remainingPairs = needsPrompt
+    }
+
+    var cancelled = false
+    val chunkSize = 100
+    var idx = 0
+    while (idx < remainingPairs.size) {
+      val end = minOf(idx + chunkSize, remainingPairs.size)
+      val chunk = remainingPairs.subList(idx, end)
+      val uriStrings = chunk.map { it.second.toString() }
+      val accepted = launcherMutex.withLock {
+        trashLauncher.launch(TrashContractInput(uriStrings))
+      }
+      if (accepted) {
+        for (pair in chunk) {
+          trashedIds.add(pair.first)
+        }
+      } else {
+        cancelled = true
+        break
+      }
+      idx = end
+    }
+
+    val status = when {
+      !cancelled -> "trashed"
+      trashedIds.isNotEmpty() -> "partial"
+      else -> "cancelled"
+    }
+
+    return Bundle().apply {
+      putString("status", status)
+      putStringArrayList("trashedIds", trashedIds)
+      putStringArrayList("notFoundIds", notFoundIds)
     }
   }
 
@@ -232,31 +305,67 @@ class FlickTrashModule : Module() {
     return Pair("$baseClause AND ${MediaStore.Images.Media.BUCKET_ID} = ?", arrayOf(folderId))
   }
 
-  private fun resolveMediaUri(assetId: String): Uri? {
-    val numericId = assetId.toLongOrNull() ?: return null
+  private fun resolveMediaUris(
+    assetIds: List<String>,
+    notFoundIds: MutableList<String>
+  ): List<Pair<String, Uri>> {
+    val resolvedMap = LinkedHashMap<String, Uri>()
+    val validNumericStrings = ArrayList<String>()
+
+    for (rawId in assetIds) {
+      val numeric = rawId.toLongOrNull()
+      if (numeric == null) {
+        notFoundIds.add(rawId)
+      } else {
+        validNumericStrings.add(numeric.toString())
+      }
+    }
+
     val projection = arrayOf(
       MediaStore.Files.FileColumns._ID,
       MediaStore.Files.FileColumns.MEDIA_TYPE
     )
-    context.contentResolver.query(
-      externalFilesUri(),
-      projection,
-      "${MediaStore.Files.FileColumns._ID} = ?",
-      arrayOf(numericId.toString()),
-      null
-    )?.use { cursor ->
-      if (!cursor.moveToFirst()) return null
-      val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID))
-      val mediaType = cursor.getInt(cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE))
-      val baseUri = when (mediaType) {
-        MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-        else -> externalFilesUri()
+
+    val sqlChunkSize = 200
+    var i = 0
+    while (i < validNumericStrings.size) {
+      val end = minOf(i + sqlChunkSize, validNumericStrings.size)
+      val chunk = validNumericStrings.subList(i, end)
+      val placeholders = chunk.joinToString(",") { "?" }
+      context.contentResolver.query(
+        externalFilesUri(),
+        projection,
+        "${MediaStore.Files.FileColumns._ID} IN ($placeholders)",
+        chunk.toTypedArray(),
+        null
+      )?.use { cursor ->
+        val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+        val typeIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+        while (cursor.moveToNext()) {
+          val idLong = cursor.getLong(idIdx)
+          val mediaType = cursor.getInt(typeIdx)
+          val baseUri = when (mediaType) {
+            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+            else -> externalFilesUri()
+          }
+          resolvedMap[idLong.toString()] = ContentUris.withAppendedId(baseUri, idLong)
+        }
       }
-      return ContentUris.withAppendedId(baseUri, id)
+      i = end
     }
-    return null
+
+    val orderedPairs = ArrayList<Pair<String, Uri>>()
+    for (idStr in validNumericStrings) {
+      val uri = resolvedMap[idStr]
+      if (uri != null) {
+        orderedPairs.add(Pair(idStr, uri))
+      } else {
+        notFoundIds.add(idStr)
+      }
+    }
+    return orderedPairs
   }
 
   private fun queryMediaFolders(mediaFilter: String): List<Bundle> {

@@ -2,6 +2,12 @@ import { requireOptionalNativeModule } from 'expo-modules-core';
 
 export type TrashResult = 'trashed' | 'cancelled' | 'unsupported' | 'not_found';
 
+export interface BatchTrashResult {
+  status: 'trashed' | 'partial' | 'cancelled' | 'unsupported';
+  trashedIds: string[];
+  notFoundIds: string[];
+}
+
 export interface NativeMediaFolder {
   id: string;
   title: string;
@@ -36,6 +42,7 @@ interface FlickTrashNative {
   openManageMediaSettings(): Promise<boolean>;
   openMediaAsync(uriString: string, mediaType: string): Promise<boolean>;
   moveToTrashAsync(assetId: string): Promise<TrashResult>;
+  moveBatchToTrashAsync(assetIds: string[]): Promise<BatchTrashResult>;
   getMediaFoldersAsync(mediaFilter: string): Promise<NativeMediaFolder[]>;
   browseFolderAsync(mediaFilter: string): Promise<NativeMediaFolder | null>;
   getFolderMediaAsync(
@@ -72,6 +79,15 @@ export async function openMediaExternally(
 export async function moveToTrashAsync(assetId: string): Promise<TrashResult> {
   if (!native) return 'unsupported';
   return native.moveToTrashAsync(assetId);
+}
+
+export async function moveBatchToTrashAsync(
+  assetIds: string[],
+): Promise<BatchTrashResult> {
+  if (!native) {
+    return { status: 'unsupported', trashedIds: [], notFoundIds: [] };
+  }
+  return native.moveBatchToTrashAsync(assetIds);
 }
 
 export async function getMediaFoldersAsync(
