@@ -216,13 +216,13 @@ export function SettingsSheet({
                   <View style={styles.infoCopy}>
                     <Text style={[styles.infoTitle, { color: palette.ink }]}>
                       {canManageMediaSilently
-                        ? 'One-Swipe Instant Trash: Enabled'
-                        : 'Enable One-Swipe Instant Trash'}
+                        ? 'Zero-Popup Recycle Bin: Enabled'
+                        : 'Enable Zero-Popup Recycle Bin'}
                     </Text>
                     <Text style={[styles.infoSub, { color: palette.inkMuted }]}>
                       {canManageMediaSilently
-                        ? 'Left swipes move items to Recycle Bin with zero popups.'
-                        : 'Grant Media Management access in Android Settings to skip confirmation popups per swipe.'}
+                        ? 'Emptying your Trash Bucket moves items to Recycle Bin with zero OS confirmation popups.'
+                        : 'Grant Media Management access in Android Settings to skip the confirmation popup when emptying your Trash Bucket.'}
                     </Text>
                   </View>
                   <Ionicons
