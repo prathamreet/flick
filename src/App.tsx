@@ -16,6 +16,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { BucketSheet } from './components/BucketSheet';
 import { FolderBrowser } from './components/FolderBrowser';
 import { SettingsSheet } from './components/SettingsSheet';
 import { SwipeCard, SwipeCardHandle } from './components/SwipeCard';
@@ -32,20 +33,27 @@ import {
   pickDeviceFolder,
   refreshCustomFolderCounts,
   requestGalleryPermission,
-  saveArchivedKeptIds,
+  saveKeptByFolder,
   saveSessionMeta,
-  trashAsset,
+  trashAssetBatch,
 } from './galleryService';
 import { isFlickTrashAvailable } from '../modules/flick-trash';
 import { getPalette, RADII, SPACING, ThemePreference, TOUCH_MIN } from './theme';
 import {
   appendUniqueAssets,
+  BucketEntry,
+  clearKeptForFolder,
+  commitBucketTrash,
+  countAllKeptIds,
+  countBucketForScope,
   createInitialTriageState,
   formatFolderCounter,
+  getExcludedIdsForScope,
+  KeptByFolderMap,
   MediaFilter,
+  mergeKeptForFolder,
   mergeScopesPreservingZero,
   PhotoAsset,
-  restoreCancelledTrash,
   ScopeOption,
   SortOrder,
   swipeTopPhoto,
@@ -77,15 +85,20 @@ function FlickMain() {
   const [hasMoreAssets, setHasMoreAssets] = useState(false);
   const [pageCursor, setPageCursor] = useState<PageCursor | undefined>(undefined);
   const [folderTotalCount, setFolderTotalCount] = useState(0);
+  const [folderAvailableMediaCount, setFolderAvailableMediaCount] = useState(0);
   const [isFetchingMore, setIsFetchingMore] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [bucketOpen, setBucketOpen] = useState(false);
+  const [bucketExitPrompt, setBucketExitPrompt] = useState(false);
+  const [isTrashingBucket, setIsTrashingBucket] = useState(false);
+  const [bucketError, setBucketError] = useState<string | null>(null);
   const [manageMediaAllowed, setManageMediaAllowed] = useState(() =>
     canManageMedia(),
   );
   const [toastText, setToastText] = useState<string | null>(null);
 
   const cardRef = useRef<SwipeCardHandle>(null);
-  const archivedKeptSetRef = useRef<Set<string>>(new Set());
+  const keptByFolderRef = useRef<KeptByFolderMap>({});
   const demoTrashedSetRef = useRef<Set<string>>(new Set());
   const topAssetRef = useRef<PhotoAsset | undefined>(undefined);
   topAssetRef.current = triage.queue[0];
@@ -94,10 +107,16 @@ function FlickMain() {
   activeScopeIdRef.current = selectedScopeId;
   const customFoldersRef = useRef(customFolders);
   customFoldersRef.current = customFolders;
+  const bucketRef = useRef(triage.bucket);
+  bucketRef.current = triage.bucket;
+  const sessionKeptRef = useRef(triage.sessionKeptIds);
+  sessionKeptRef.current = triage.sessionKeptIds;
 
-  const getDemoExcludeSet = useCallback(() => {
-    const merged = new Set(archivedKeptSetRef.current);
-    demoTrashedSetRef.current.forEach((id) => merged.add(id));
+  const getDemoScopeExcludeSet = useCallback((bucket: BucketEntry[]) => {
+    const merged = new Set<string>(demoTrashedSetRef.current);
+    for (let i = 0; i < bucket.length; i++) {
+      merged.add(bucket[i].asset.id);
+    }
     return merged;
   }, []);
 
@@ -105,7 +124,7 @@ function FlickMain() {
 
   const persistMetaNow = useCallback(
     (snapshot: {
-      sessionKeptIds: string[];
+      bucketEntries: BucketEntry[];
       doneFolderIds: string[];
       totalKeptCount: number;
       totalTrashedCount: number;
@@ -116,10 +135,22 @@ function FlickMain() {
     [],
   );
 
+  const commitSessionKeptToFolder = useCallback(
+    (folderId: string, ids: string[]) => {
+      if (ids.length === 0) return;
+      const updated = mergeKeptForFolder(keptByFolderRef.current, folderId, ids);
+      if (updated === keptByFolderRef.current) return;
+      keptByFolderRef.current = updated;
+      setArchivedKeptCount(countAllKeptIds(updated));
+      void saveKeptByFolder(updated);
+    },
+    [],
+  );
+
   const refreshScopes = useCallback(
     async (filter: MediaFilter, demoMode: boolean, preserveEmpty = true) => {
       const list = demoMode
-        ? getDemoScopes(filter, getDemoExcludeSet())
+        ? getDemoScopes(filter, getDemoScopeExcludeSet(bucketRef.current))
         : await loadScopes(filter);
       setScopes((prev) =>
         preserveEmpty
@@ -134,7 +165,7 @@ function FlickMain() {
         setCustomFolders(updatedCustom);
       }
     },
-    [getDemoExcludeSet],
+    [getDemoScopeExcludeSet],
   );
 
   const loadQueueForScope = useCallback(
@@ -145,21 +176,30 @@ function FlickMain() {
       demoMode: boolean;
       extraSkipIds?: string[];
       fallbackCount?: number;
+      overrideSessionKept?: string[];
     }) => {
       const reqId = ++scopeRequestTokenRef.current;
-
-      let skip: ReadonlySet<string> = params.demoMode
-        ? getDemoExcludeSet()
-        : archivedKeptSetRef.current;
-      if (params.extraSkipIds && params.extraSkipIds.length > 0) {
-        const merged = new Set(skip);
-        for (let i = 0; i < params.extraSkipIds.length; i++) {
-          merged.add(params.extraSkipIds[i]);
-        }
-        skip = merged;
-      }
+      const activeSessionKept = params.overrideSessionKept ?? sessionKeptRef.current;
+      const extraSet =
+        params.extraSkipIds && params.extraSkipIds.length > 0
+          ? new Set(params.extraSkipIds)
+          : undefined;
+      const skip = getExcludedIdsForScope(
+        keptByFolderRef.current,
+        params.scopeId,
+        activeSessionKept,
+        bucketRef.current,
+        extraSet,
+      );
 
       if (params.demoMode) {
+        const bucketOnlySkip = getDemoScopeExcludeSet(bucketRef.current);
+        const rawInDemo = getDemoAssets(
+          params.scopeId,
+          params.order,
+          params.filter,
+          bucketOnlySkip,
+        );
         const demoAssets = getDemoAssets(
           params.scopeId,
           params.order,
@@ -175,6 +215,7 @@ function FlickMain() {
           folderKeptCount: 0,
         }));
         setFolderTotalCount(demoAssets.length);
+        setFolderAvailableMediaCount(rawInDemo.length);
         setHasMoreAssets(false);
         setPageCursor(undefined);
         setIsFetchingMore(false);
@@ -191,6 +232,9 @@ function FlickMain() {
           targetCount: 16,
         });
         if (reqId !== scopeRequestTokenRef.current) return;
+        const inFolderBucket = countBucketForScope(bucketRef.current, params.scopeId);
+        const availableMedia = Math.max(0, page.unskippedTotalCount - inFolderBucket);
+
         setTriage((prev) => ({
           ...prev,
           queue: page.assets,
@@ -199,6 +243,7 @@ function FlickMain() {
           folderTrashedCount: 0,
           folderKeptCount: 0,
         }));
+        setFolderAvailableMediaCount(availableMedia);
         setFolderTotalCount(
           !page.hasNextPage
             ? page.assets.length
@@ -216,36 +261,35 @@ function FlickMain() {
         }
       }
     },
-    [getDemoExcludeSet],
+    [getDemoScopeExcludeSet],
   );
 
   const bootstrap = useCallback(
     async (forceDemo = false) => {
       const progress = await loadProgress();
-      const archived = new Set(progress.archivedKeptIds);
-      // Merge unarchived session kept IDs from prior app run so they aren't re-queued.
-      for (let i = 0; i < progress.sessionKeptIds.length; i++) {
-        archived.add(progress.sessionKeptIds[i]);
-      }
-      archivedKeptSetRef.current = archived;
-      if (progress.sessionKeptIds.length > 0) {
-        void saveArchivedKeptIds(Array.from(archived));
-      }
-      setArchivedKeptCount(archived.size);
+      keptByFolderRef.current = progress.keptByFolder;
+      setArchivedKeptCount(countAllKeptIds(progress.keptByFolder));
       setDoneFolderIds(progress.doneFolderIds);
       setSortOrder(progress.sortOrder);
       setMediaFilter(progress.mediaFilter);
       setThemePreference(progress.themePreference);
       setManageMediaAllowed(canManageMedia());
-      setTriage(
-        createInitialTriageState(
-          progress.totalKeptCount,
-          progress.totalTrashedCount,
-        ),
+
+      const initialState = createInitialTriageState(
+        progress.totalKeptCount,
+        progress.totalTrashedCount,
+        progress.bucketEntries,
       );
+      bucketRef.current = initialState.bucket;
+      setTriage(initialState);
 
       if (forceDemo || Platform.OS === 'web') {
-        setScopes(getDemoScopes(progress.mediaFilter, getDemoExcludeSet()));
+        setScopes(
+          getDemoScopes(
+            progress.mediaFilter,
+            getDemoScopeExcludeSet(progress.bucketEntries),
+          ),
+        );
         setPermissionState('demo');
         setViewMode('folders');
         return;
@@ -266,7 +310,7 @@ function FlickMain() {
       setScopes(scopeList);
       setViewMode('folders');
     },
-    [getDemoExcludeSet],
+    [getDemoScopeExcludeSet],
   );
 
   useEffect(() => {
@@ -274,7 +318,7 @@ function FlickMain() {
   }, [bootstrap]);
 
   const latestSnapshotRef = useRef({
-    sessionKeptIds: triage.sessionKeptIds,
+    bucketEntries: triage.bucket,
     doneFolderIds,
     totalKeptCount: triage.totalKeptCount,
     totalTrashedCount: triage.totalTrashedCount,
@@ -283,7 +327,7 @@ function FlickMain() {
     themePreference,
   });
   latestSnapshotRef.current = {
-    sessionKeptIds: triage.sessionKeptIds,
+    bucketEntries: triage.bucket,
     doneFolderIds,
     totalKeptCount: triage.totalKeptCount,
     totalTrashedCount: triage.totalTrashedCount,
@@ -305,7 +349,7 @@ function FlickMain() {
     persistMetaNow,
     sortOrder,
     themePreference,
-    triage.sessionKeptIds,
+    triage.bucket,
     triage.totalTrashedCount,
     triage.totalKeptCount,
   ]);
@@ -342,10 +386,12 @@ function FlickMain() {
     const reqId = scopeRequestTokenRef.current;
     setIsFetchingMore(true);
 
-    const excluded = new Set(archivedKeptSetRef.current);
-    for (let i = 0; i < triage.sessionKeptIds.length; i++) {
-      excluded.add(triage.sessionKeptIds[i]);
-    }
+    const excluded = getExcludedIdsForScope(
+      keptByFolderRef.current,
+      selectedScopeId,
+      triage.sessionKeptIds,
+      triage.bucket,
+    );
 
     void fetchUntriagedPage({
       scopeId: selectedScopeId,
@@ -392,12 +438,13 @@ function FlickMain() {
     permissionState,
     selectedScopeId,
     sortOrder,
+    triage.bucket,
     triage.queue.length,
     triage.sessionKeptIds,
     viewMode,
   ]);
 
-  // Pre-warm disk cache only for upcoming photos (skip heavy video files)
+  // Pre-warm disk cache only for upcoming photos
   useEffect(() => {
     if (Platform.OS === 'web' || viewMode !== 'deck') return;
     const uris: string[] = [];
@@ -418,19 +465,11 @@ function FlickMain() {
     return () => clearTimeout(t);
   }, [toastText]);
 
-  const mergeArchivedKept = useCallback((ids: string[]) => {
-    if (ids.length === 0) return;
-    for (let i = 0; i < ids.length; i++) {
-      archivedKeptSetRef.current.add(ids[i]);
-    }
-    setArchivedKeptCount(archivedKeptSetRef.current.size);
-    void saveArchivedKeptIds(Array.from(archivedKeptSetRef.current));
-  }, []);
-
   const handleOpenFolder = useCallback(
     async (scope: ScopeOption) => {
-      mergeArchivedKept(triage.sessionKeptIds);
+      commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
       setSelectedScopeId(scope.id);
+      activeScopeIdRef.current = scope.id;
       setTriage((prev) => ({
         ...prev,
         sessionKeptIds: [],
@@ -443,16 +482,10 @@ function FlickMain() {
         filter: mediaFilter,
         demoMode: permissionState === 'demo',
         fallbackCount: scope.count,
+        overrideSessionKept: [],
       });
     },
-    [
-      loadQueueForScope,
-      mediaFilter,
-      mergeArchivedKept,
-      permissionState,
-      sortOrder,
-      triage.sessionKeptIds,
-    ],
+    [commitSessionKeptToFolder, loadQueueForScope, mediaFilter, permissionState, sortOrder],
   );
 
   const handleBrowseSystemFolder = useCallback(async () => {
@@ -472,7 +505,7 @@ function FlickMain() {
   const handleBackToFolders = useCallback(() => {
     scopeRequestTokenRef.current++;
     setIsFetchingMore(false);
-    mergeArchivedKept(triage.sessionKeptIds);
+    commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
     setTriage((prev) => ({
       ...prev,
       sessionKeptIds: [],
@@ -480,18 +513,19 @@ function FlickMain() {
     }));
     setViewMode('folders');
     void refreshScopes(mediaFilter, permissionState === 'demo');
-  }, [
-    mediaFilter,
-    mergeArchivedKept,
-    permissionState,
-    refreshScopes,
-    triage.sessionKeptIds,
-  ]);
+  }, [commitSessionKeptToFolder, mediaFilter, permissionState, refreshScopes]);
 
-  // Android hardware back in deck returns to Folder Browser cleanly
+  // Android hardware back: closes modals -> leaves Deck -> prompts Bucket before exiting app
   useEffect(() => {
     if (Platform.OS !== 'android') return;
     const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (isTrashingBucket) return true;
+      if (bucketOpen) {
+        setBucketOpen(false);
+        setBucketExitPrompt(false);
+        setBucketError(null);
+        return true;
+      }
       if (settingsOpen) {
         setSettingsOpen(false);
         return true;
@@ -500,21 +534,58 @@ function FlickMain() {
         handleBackToFolders();
         return true;
       }
+      if (triage.bucket.length > 0) {
+        setBucketExitPrompt(true);
+        setBucketError(null);
+        setBucketOpen(true);
+        return true;
+      }
       return false;
     });
     return () => sub.remove();
-  }, [handleBackToFolders, settingsOpen, viewMode]);
+  }, [
+    bucketOpen,
+    handleBackToFolders,
+    isTrashingBucket,
+    settingsOpen,
+    triage.bucket.length,
+    viewMode,
+  ]);
 
-  const handleToggleFolderDone = useCallback((folderId: string) => {
-    if (!folderId || folderId === 'all') return;
-    setDoneFolderIds((prev) => {
-      const next = toggleDoneFolderId(prev, folderId);
-      setToastText(
-        next.includes(folderId) ? 'Folder marked as Done' : 'Folder reopened',
-      );
-      return next;
-    });
-  }, []);
+  const handleToggleFolderDone = useCallback(
+    async (folderId: string) => {
+      if (!folderId || folderId === 'all') return;
+      const isMarkingDone = !doneFolderSet.has(folderId);
+      setDoneFolderIds((prev) => toggleDoneFolderId(prev, folderId));
+
+      if (!isMarkingDone) {
+        // Reopening a folder clears kept flags for that folder so user can browse all remaining items again.
+        const nextKept = clearKeptForFolder(keptByFolderRef.current, folderId);
+        keptByFolderRef.current = nextKept;
+        setArchivedKeptCount(countAllKeptIds(nextKept));
+        void saveKeptByFolder(nextKept);
+        setToastText('Folder reopened — remaining items ready to review');
+
+        if (viewMode === 'deck' && activeScopeIdRef.current === folderId) {
+          setTriage((prev) => ({
+            ...prev,
+            sessionKeptIds: [],
+            lastKeptAsset: null,
+          }));
+          await loadQueueForScope({
+            scopeId: folderId,
+            order: sortOrder,
+            filter: mediaFilter,
+            demoMode: permissionState === 'demo',
+            overrideSessionKept: [],
+          });
+        }
+      } else {
+        setToastText('Folder marked as Done');
+      }
+    },
+    [doneFolderSet, loadQueueForScope, mediaFilter, permissionState, sortOrder, viewMode],
+  );
 
   const handleMarkDoneAndGoBack = useCallback(() => {
     if (selectedScopeId !== 'all' && !doneFolderSet.has(selectedScopeId)) {
@@ -524,67 +595,57 @@ function FlickMain() {
     handleBackToFolders();
   }, [doneFolderSet, handleBackToFolders, selectedScopeId]);
 
-  const handleSwipeComplete = useCallback(
-    (action: TriageAction) => {
-      const swipedAsset = topAssetRef.current;
-      if (!swipedAsset) return;
-      const swipedScopeId = activeScopeIdRef.current;
+  const handleReviewFolderAgain = useCallback(async () => {
+    const scopeId = activeScopeIdRef.current;
+    const nextKept = clearKeptForFolder(keptByFolderRef.current, scopeId);
+    keptByFolderRef.current = nextKept;
+    setArchivedKeptCount(countAllKeptIds(nextKept));
+    void saveKeptByFolder(nextKept);
 
-      if (Platform.OS !== 'web') {
-        void Haptics.impactAsync(
-          action === 'trash'
-            ? Haptics.ImpactFeedbackStyle.Medium
-            : Haptics.ImpactFeedbackStyle.Light,
-        );
-      }
+    if (doneFolderSet.has(scopeId)) {
+      setDoneFolderIds((prev) => toggleDoneFolderId(prev, scopeId));
+    }
 
-      setTriage((prev) => swipeTopPhoto(prev, action));
+    setTriage((prev) => ({
+      ...prev,
+      sessionKeptIds: [],
+      lastKeptAsset: null,
+    }));
+    await loadQueueForScope({
+      scopeId,
+      order: sortOrder,
+      filter: mediaFilter,
+      demoMode: permissionState === 'demo',
+      overrideSessionKept: [],
+    });
+  }, [doneFolderSet, loadQueueForScope, mediaFilter, permissionState, sortOrder]);
 
-      if (action === 'trash') {
-        const isDemo = permissionState === 'demo';
-        if (isDemo) {
-          demoTrashedSetRef.current.add(swipedAsset.id);
-        }
-        void trashAsset(swipedAsset.id, isDemo)
-          .then((res) => {
-            if (res === 'trashed') {
-              setToastText('Moved to Recycle Bin');
-              void refreshScopes(mediaFilter, isDemo);
-            } else if (res === 'cancelled') {
-              if (isDemo) demoTrashedSetRef.current.delete(swipedAsset.id);
-              setToastText('Cancelled — nothing moved to Recycle Bin');
-              if (swipedScopeId === activeScopeIdRef.current) {
-                setTriage((curr) => restoreCancelledTrash(curr, swipedAsset));
-              }
-            } else if (res === 'unsupported') {
-              if (isDemo) demoTrashedSetRef.current.delete(swipedAsset.id);
-              setToastText('Recycle Bin requires Android 11 or newer');
-              if (swipedScopeId === activeScopeIdRef.current) {
-                setTriage((curr) => restoreCancelledTrash(curr, swipedAsset));
-              }
-            } else {
-              setToastText('Item already removed from device');
-            }
-          })
-          .catch(() => {
-            if (isDemo) demoTrashedSetRef.current.delete(swipedAsset.id);
-            setToastText('Could not move item to Recycle Bin');
-            if (swipedScopeId === activeScopeIdRef.current) {
-              setTriage((curr) => restoreCancelledTrash(curr, swipedAsset));
-            }
-          });
-      }
-    },
-    [mediaFilter, permissionState, refreshScopes],
-  );
+  const handleSwipeComplete = useCallback((action: TriageAction) => {
+    if (Platform.OS !== 'web') {
+      void Haptics.impactAsync(
+        action === 'trash'
+          ? Haptics.ImpactFeedbackStyle.Medium
+          : Haptics.ImpactFeedbackStyle.Light,
+      );
+    }
 
-  // Only Keep can be undone; Trash has zero undo command anywhere in Flick.
+    setTriage((prev) => swipeTopPhoto(prev, action, activeScopeIdRef.current));
+  }, []);
+
+  // Only Keep can be undone; left-swiped items queue into the Bucket for Android Recycle Bin.
   const handleUndoKeep = useCallback(() => {
     setTriage((prev) => undoLastKeep(prev));
   }, []);
 
   useEffect(() => {
-    if (Platform.OS !== 'web' || viewMode !== 'deck' || settingsOpen) return;
+    if (
+      Platform.OS !== 'web' ||
+      viewMode !== 'deck' ||
+      settingsOpen ||
+      bucketOpen
+    ) {
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'ArrowLeft') cardRef.current?.triggerSwipe('trash');
       if (e.key === 'ArrowRight') cardRef.current?.triggerSwipe('keep');
@@ -594,10 +655,98 @@ function FlickMain() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndoKeep, settingsOpen, viewMode]);
+  }, [bucketOpen, handleUndoKeep, settingsOpen, viewMode]);
+
+  const handleOpenBucket = useCallback(() => {
+    setBucketExitPrompt(false);
+    setBucketError(null);
+    setBucketOpen(true);
+  }, []);
+
+  const handleMoveBucketToRecycleBin = useCallback(async () => {
+    const entries = bucketRef.current;
+    if (entries.length === 0) {
+      setBucketOpen(false);
+      setBucketExitPrompt(false);
+      return;
+    }
+
+    setIsTrashingBucket(true);
+    setBucketError(null);
+    const isDemo = permissionState === 'demo';
+    const ids = entries.map((e) => e.asset.id);
+
+    try {
+      const result = await trashAssetBatch(ids, isDemo);
+
+      if (result.status === 'unsupported') {
+        setBucketError(
+          'Android Recycle Bin requires Android 11 or newer. Nothing was removed.',
+        );
+        return;
+      }
+
+      if (result.status === 'cancelled') {
+        setBucketError(
+          'Recycle Bin confirmation cancelled — items stay safely in your Bucket.',
+        );
+        return;
+      }
+
+      if (isDemo) {
+        for (const id of result.trashedIds) {
+          demoTrashedSetRef.current.add(id);
+        }
+      }
+
+      setTriage((prev) =>
+        commitBucketTrash(prev, result.trashedIds, result.notFoundIds),
+      );
+      void refreshScopes(mediaFilter, isDemo);
+
+      const movedCount = result.trashedIds.length;
+      if (result.status === 'partial') {
+        setBucketError(
+          `Moved ${movedCount} to Recycle Bin; remaining items stayed in Bucket after cancel.`,
+        );
+        return;
+      }
+
+      setBucketOpen(false);
+      const shouldExitAfter = bucketExitPrompt;
+      setBucketExitPrompt(false);
+      setToastText(
+        `Moved ${movedCount} ${movedCount === 1 ? 'item' : 'items'} to Recycle Bin`,
+      );
+
+      if (shouldExitAfter && Platform.OS === 'android') {
+        void persistMetaNow({
+          ...latestSnapshotRef.current,
+          bucketEntries: [],
+          totalTrashedCount: latestSnapshotRef.current.totalTrashedCount + movedCount,
+        }).finally(() => {
+          BackHandler.exitApp();
+        });
+      }
+    } catch {
+      setBucketError('Could not move Bucket items to Recycle Bin. Try again.');
+    } finally {
+      setIsTrashingBucket(false);
+    }
+  }, [bucketExitPrompt, mediaFilter, permissionState, persistMetaNow, refreshScopes]);
+
+  const handleExitKeepInBucket = useCallback(() => {
+    setBucketOpen(false);
+    setBucketExitPrompt(false);
+    void persistMetaNow(latestSnapshotRef.current).finally(() => {
+      if (Platform.OS === 'android') {
+        BackHandler.exitApp();
+      }
+    });
+  }, [persistMetaNow]);
 
   const handleSortChange = async (nextOrder: SortOrder) => {
-    mergeArchivedKept(triage.sessionKeptIds);
+    commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
     setSortOrder(nextOrder);
     setTriage((prev) => ({
       ...prev,
@@ -610,12 +759,13 @@ function FlickMain() {
         order: nextOrder,
         filter: mediaFilter,
         demoMode: permissionState === 'demo',
+        overrideSessionKept: [],
       });
     }
   };
 
   const handleMediaFilterChange = async (nextFilter: MediaFilter) => {
-    mergeArchivedKept(triage.sessionKeptIds);
+    commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
     setMediaFilter(nextFilter);
     setTriage((prev) => ({
       ...prev,
@@ -629,15 +779,16 @@ function FlickMain() {
         order: sortOrder,
         filter: nextFilter,
         demoMode: permissionState === 'demo',
+        overrideSessionKept: [],
       });
     }
   };
 
   const handleResetKept = async () => {
     setSettingsOpen(false);
-    archivedKeptSetRef.current.clear();
+    keptByFolderRef.current = {};
     setArchivedKeptCount(0);
-    void saveArchivedKeptIds([]);
+    void saveKeptByFolder({});
     setTriage((prev) => ({
       ...prev,
       sessionKeptIds: [],
@@ -650,6 +801,7 @@ function FlickMain() {
         order: sortOrder,
         filter: mediaFilter,
         demoMode: permissionState === 'demo',
+        overrideSessionKept: [],
       });
     }
     setToastText('Previously kept items restored to folders');
@@ -668,7 +820,7 @@ function FlickMain() {
     cardRef.current?.triggerSwipe('keep');
   }, []);
 
-  const allScopes =
+  const rawScopes =
     customFolders.length === 0
       ? scopes
       : [
@@ -677,19 +829,40 @@ function FlickMain() {
           ...scopes.slice(1).filter((s) => !customFolders.some((c) => c.id === s.id)),
         ];
 
-  const activeScope = allScopes.find((s) => s.id === selectedScopeId) ?? {
+  const displayScopes = useMemo(
+    () =>
+      rawScopes.map((scope) => {
+        const inBucket = countBucketForScope(triage.bucket, scope.id);
+        return inBucket > 0
+          ? { ...scope, count: Math.max(0, scope.count - inBucket) }
+          : scope;
+      }),
+    [rawScopes, triage.bucket],
+  );
+
+  const activeScope = displayScopes.find((s) => s.id === selectedScopeId) ?? {
     id: selectedScopeId,
     title: 'Selected Folder',
     count: folderTotalCount,
   };
 
   const progressDenom = Math.max(
-    1,
-    Math.max(folderTotalCount, triage.folderReviewedCount + triage.queue.length),
+    folderTotalCount,
+    triage.folderReviewedCount + triage.queue.length,
   );
-  const progressRatio = Math.min(1, triage.folderReviewedCount / progressDenom);
+  const progressRatio =
+    progressDenom > 0
+      ? Math.min(1, triage.folderReviewedCount / progressDenom)
+      : 0;
   const topAsset = triage.queue[0];
   const nextAsset = triage.queue[1];
+
+  const remainingUnbucketedInFolder = Math.max(
+    0,
+    folderAvailableMediaCount - triage.folderTrashedCount,
+  );
+  const hasKeptToReReview =
+    !topAsset && !isFetchingMore && remainingUnbucketedInFolder > 0;
 
   return (
     <View style={[styles.root, { backgroundColor: palette.background }]}>
@@ -725,7 +898,7 @@ function FlickMain() {
             <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
               {permissionState === 'blocked'
                 ? 'Photos & videos permission was denied in Android Settings. Enable storage access there to scan folders.'
-                : 'Flick reads photos & videos directly on your phone. Left swipe sends items immediately to Android Recycle Bin — restore or empty them there anytime.'}
+                : 'Flick reads photos & videos directly on your phone. Left swipe queues items into your Trash Bucket so you can move them to Android Recycle Bin in one tap.'}
             </Text>
             <Pressable
               onPress={() =>
@@ -763,12 +936,14 @@ function FlickMain() {
             canBrowseSystemFolder={
               permissionState === 'granted' && isFlickTrashAvailable
             }
-            scopes={allScopes}
+            scopes={displayScopes}
             selectedScopeId={selectedScopeId}
             doneFolderIds={doneFolderSet}
+            bucketCount={triage.bucket.length}
             onSelectFolder={(scope) => void handleOpenFolder(scope)}
-            onToggleFolderDone={handleToggleFolderDone}
+            onToggleFolderDone={(id) => void handleToggleFolderDone(id)}
             onBrowseSystemFolder={() => void handleBrowseSystemFolder()}
+            onOpenBucket={handleOpenBucket}
             onOpenSettings={() => setSettingsOpen(true)}
           />
         ) : (
@@ -796,9 +971,47 @@ function FlickMain() {
               </Pressable>
 
               <View style={styles.topActions}>
+                <Pressable
+                  onPress={handleOpenBucket}
+                  style={[
+                    styles.bucketChip,
+                    {
+                      backgroundColor:
+                        triage.bucket.length > 0
+                          ? palette.tossContainer
+                          : palette.surfaceTonal,
+                      borderColor:
+                        triage.bucket.length > 0 ? palette.toss : palette.outline,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Open trash bucket with ${triage.bucket.length} items`}
+                >
+                  <Ionicons
+                    name="trash-outline"
+                    size={17}
+                    color={
+                      triage.bucket.length > 0 ? palette.onToss : palette.inkMuted
+                    }
+                  />
+                  <Text
+                    style={[
+                      styles.bucketChipText,
+                      {
+                        color:
+                          triage.bucket.length > 0
+                            ? palette.onToss
+                            : palette.inkMuted,
+                      },
+                    ]}
+                  >
+                    {triage.bucket.length.toLocaleString()}
+                  </Text>
+                </Pressable>
+
                 {selectedScopeId !== 'all' ? (
                   <Pressable
-                    onPress={() => handleToggleFolderDone(selectedScopeId)}
+                    onPress={() => void handleToggleFolderDone(selectedScopeId)}
                     style={[
                       styles.doneChip,
                       {
@@ -813,7 +1026,7 @@ function FlickMain() {
                     accessibilityRole="button"
                     accessibilityLabel={
                       doneFolderSet.has(selectedScopeId)
-                        ? 'Unmark folder as done'
+                        ? 'Reopen folder'
                         : 'Mark folder as done'
                     }
                   >
@@ -867,7 +1080,7 @@ function FlickMain() {
                 {formatFolderCounter(triage.folderReviewedCount, progressDenom)}
               </Text>
               <Text style={[styles.rollLabel, { color: palette.inkMuted }]}>
-                {triage.folderTrashedCount} TRASHED · {triage.folderKeptCount} KEPT
+                {triage.folderTrashedCount} BUCKET · {triage.folderKeptCount} KEPT
               </Text>
             </View>
 
@@ -909,6 +1122,69 @@ function FlickMain() {
                     Loading folder media...
                   </Text>
                 </View>
+              ) : hasKeptToReReview ? (
+                <View
+                  style={[
+                    styles.emptyDeckCard,
+                    {
+                      backgroundColor: palette.surfaceElevated,
+                      borderColor: palette.outline,
+                    },
+                  ]}
+                >
+                  <Ionicons name="refresh-outline" size={38} color={palette.ink} />
+                  <Text style={[styles.stateTitle, { color: palette.ink }]}>
+                    {remainingUnbucketedInFolder.toLocaleString()} Kept{' '}
+                    {remainingUnbucketedInFolder === 1 ? 'Item' : 'Items'} Remaining
+                  </Text>
+                  <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
+                    You finished this pass, and{' '}
+                    {remainingUnbucketedInFolder.toLocaleString()} non-trashed{' '}
+                    {remainingUnbucketedInFolder === 1 ? 'item stays' : 'items stay'} in
+                    this folder. Want another pass to delete more?
+                  </Text>
+                  <Pressable
+                    onPress={() => void handleReviewFolderAgain()}
+                    style={[styles.actionPill, { backgroundColor: palette.accent }]}
+                  >
+                    <Text
+                      style={[styles.actionPillText, { color: palette.onAccent }]}
+                    >
+                      Review {remainingUnbucketedInFolder.toLocaleString()} Items Again
+                    </Text>
+                  </Pressable>
+                  {selectedScopeId !== 'all' && !doneFolderSet.has(selectedScopeId) ? (
+                    <Pressable
+                      onPress={handleMarkDoneAndGoBack}
+                      style={[
+                        styles.ghostPill,
+                        {
+                          backgroundColor: palette.surfaceTonal,
+                          borderColor: palette.outline,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.ghostPillText, { color: palette.ink }]}>
+                        Set Done & Go Back
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Pressable
+                      onPress={handleBackToFolders}
+                      style={[
+                        styles.ghostPill,
+                        {
+                          backgroundColor: palette.surfaceTonal,
+                          borderColor: palette.outline,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.ghostPillText, { color: palette.ink }]}>
+                        Choose Another Folder
+                      </Text>
+                    </Pressable>
+                  )}
+                </View>
               ) : (
                 <View
                   style={[
@@ -921,28 +1197,40 @@ function FlickMain() {
                 >
                   <Ionicons
                     name={
-                      folderTotalCount === 0 && triage.folderReviewedCount === 0
+                      triage.folderReviewedCount === 0 && folderTotalCount === 0
                         ? 'folder-open-outline'
                         : 'checkmark-done'
                     }
                     size={38}
                     color={
-                      folderTotalCount === 0 && triage.folderReviewedCount === 0
+                      triage.folderReviewedCount === 0 && folderTotalCount === 0
                         ? palette.inkMuted
                         : palette.onKeep
                     }
                   />
                   <Text style={[styles.stateTitle, { color: palette.ink }]}>
-                    {folderTotalCount === 0 && triage.folderReviewedCount === 0
+                    {triage.folderReviewedCount === 0 && folderTotalCount === 0
                       ? 'No Gallery Media Here'
                       : 'Folder Cleared'}
                   </Text>
                   <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
-                    {folderTotalCount === 0 && triage.folderReviewedCount === 0
+                    {triage.folderReviewedCount === 0 && folderTotalCount === 0
                       ? 'Only Android-indexed photos & videos can be sent to Recycle Bin. Try another folder or check Media Type in Settings.'
-                      : `Kept ${triage.totalKeptCount.toLocaleString()} · Sent ${triage.totalTrashedCount.toLocaleString()} to Recycle Bin across this device.`}
+                      : `${triage.folderTrashedCount.toLocaleString()} queued to Bucket · ${triage.totalTrashedCount.toLocaleString()} moved to Recycle Bin across device.`}
                   </Text>
-                  {selectedScopeId !== 'all' && !doneFolderSet.has(selectedScopeId) ? (
+                  {triage.bucket.length > 0 ? (
+                    <Pressable
+                      onPress={handleOpenBucket}
+                      style={[
+                        styles.actionPill,
+                        { backgroundColor: palette.tossFilled },
+                      ]}
+                    >
+                      <Text style={[styles.actionPillText, { color: '#FFFFFF' }]}>
+                        Move {triage.bucket.length.toLocaleString()} to Recycle Bin
+                      </Text>
+                    </Pressable>
+                  ) : selectedScopeId !== 'all' && !doneFolderSet.has(selectedScopeId) ? (
                     <Pressable
                       onPress={handleMarkDoneAndGoBack}
                       style={[styles.actionPill, { backgroundColor: palette.accent }]}
@@ -956,25 +1244,15 @@ function FlickMain() {
                   ) : null}
                   <Pressable
                     onPress={handleBackToFolders}
-                    style={
-                      selectedScopeId !== 'all' && !doneFolderSet.has(selectedScopeId)
-                        ? [
-                            styles.ghostPill,
-                            {
-                              backgroundColor: palette.surfaceTonal,
-                              borderColor: palette.outline,
-                            },
-                          ]
-                        : [styles.actionPill, { backgroundColor: palette.accent }]
-                    }
+                    style={[
+                      styles.ghostPill,
+                      {
+                        backgroundColor: palette.surfaceTonal,
+                        borderColor: palette.outline,
+                      },
+                    ]}
                   >
-                    <Text
-                      style={
-                        selectedScopeId !== 'all' && !doneFolderSet.has(selectedScopeId)
-                          ? [styles.ghostPillText, { color: palette.ink }]
-                          : [styles.actionPillText, { color: palette.onAccent }]
-                      }
-                    >
+                    <Text style={[styles.ghostPillText, { color: palette.ink }]}>
                       Choose Another Folder
                     </Text>
                   </Pressable>
@@ -995,7 +1273,7 @@ function FlickMain() {
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel="Send item to Recycle Bin"
+                accessibilityLabel="Add item to Trash Bucket"
               >
                 <Ionicons name="trash-outline" size={20} color={palette.onToss} />
                 <Text style={[styles.dockActionText, { color: palette.onToss }]}>
@@ -1059,6 +1337,23 @@ function FlickMain() {
             </Text>
           </View>
         ) : null}
+
+        <BucketSheet
+          visible={bucketOpen}
+          palette={palette}
+          bucket={triage.bucket}
+          isTrashing={isTrashingBucket}
+          isExitPrompt={bucketExitPrompt}
+          errorMessage={bucketError}
+          onMoveToRecycleBin={() => void handleMoveBucketToRecycleBin()}
+          onExitKeepInBucket={handleExitKeepInBucket}
+          onClose={() => {
+            if (isTrashingBucket) return;
+            setBucketOpen(false);
+            setBucketExitPrompt(false);
+            setBucketError(null);
+          }}
+        />
 
         <SettingsSheet
           visible={settingsOpen}
@@ -1160,7 +1455,7 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 4,
     paddingLeft: SPACING.sm,
     paddingRight: SPACING.md,
     borderRadius: RADII.pill,
@@ -1174,17 +1469,31 @@ const styles = StyleSheet.create({
   topActions: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: SPACING.sm,
+    gap: SPACING.xs,
     flexShrink: 0,
   },
-  doneChip: {
+  bucketChip: {
     minHeight: TOUCH_MIN,
-    paddingHorizontal: SPACING.md,
+    paddingHorizontal: SPACING.sm + 2,
     borderRadius: RADII.pill,
     borderWidth: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
+    gap: 5,
+  },
+  bucketChipText: {
+    fontSize: 13,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  doneChip: {
+    minHeight: TOUCH_MIN,
+    paddingHorizontal: SPACING.sm + 2,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
   doneChipText: {
     fontSize: 13,
