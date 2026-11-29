@@ -42,103 +42,90 @@ const VELOCITY_THRESHOLD = 0.6;
 
 export const SwipeCard = React.memo(
   forwardRef<SwipeCardHandle, SwipeCardProps>(
-  ({ asset, nextAsset, frameTag, palette, onSwipe }, ref) => {
-    const { width: screenWidth } = useWindowDimensions();
-    const flyDistanceRef = useRef(Math.max(screenWidth * 1.25, 480));
-    flyDistanceRef.current = Math.max(screenWidth * 1.25, 480);
+    ({ asset, nextAsset, frameTag, palette, onSwipe }, ref) => {
+      const { width: screenWidth } = useWindowDimensions();
+      const flyDistanceRef = useRef(Math.max(screenWidth * 1.25, 480));
+      flyDistanceRef.current = Math.max(screenWidth * 1.25, 480);
 
-    const pan = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
-    const [containMode, setContainMode] = useState(false);
-    const isAnimatingOut = useRef(false);
-    const reduceMotionRef = useRef(false);
-    const onSwipeRef = useRef(onSwipe);
-    onSwipeRef.current = onSwipe;
+      const pan = useRef(new Animated.ValueXY({ x: 0, y: 0 })).current;
+      const [containMode, setContainMode] = useState(false);
+      const isAnimatingOut = useRef(false);
+      const reduceMotionRef = useRef(false);
+      const onSwipeRef = useRef(onSwipe);
+      onSwipeRef.current = onSwipe;
 
-    useEffect(() => {
-      let mounted = true;
-      void AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
-        if (mounted) reduceMotionRef.current = enabled;
-      });
-      const sub = AccessibilityInfo.addEventListener(
-        'reduceMotionChanged',
-        (enabled) => {
-          reduceMotionRef.current = enabled;
-        },
-      );
-      return () => {
-        mounted = false;
-        sub.remove();
-      };
-    }, []);
+      useEffect(() => {
+        let mounted = true;
+        void AccessibilityInfo.isReduceMotionEnabled().then((enabled) => {
+          if (mounted) reduceMotionRef.current = enabled;
+        });
+        const sub = AccessibilityInfo.addEventListener(
+          'reduceMotionChanged',
+          (enabled) => {
+            reduceMotionRef.current = enabled;
+          },
+        );
+        return () => {
+          mounted = false;
+          sub.remove();
+        };
+      }, []);
 
-    useEffect(() => {
-      isAnimatingOut.current = false;
-      pan.setValue({ x: 0, y: 0 });
-      setContainMode(false);
-    }, [asset.id, pan]);
+      useEffect(() => {
+        isAnimatingOut.current = false;
+        pan.setValue({ x: 0, y: 0 });
+        setContainMode(false);
+      }, [asset.id, pan]);
 
-    const commitOut = (action: TriageAction) => {
-      if (isAnimatingOut.current) return;
-      isAnimatingOut.current = true;
+      const commitOut = (action: TriageAction) => {
+        if (isAnimatingOut.current) return;
+        isAnimatingOut.current = true;
 
-      if (reduceMotionRef.current) {
-        onSwipeRef.current(action);
-        return;
-      }
-
-      const targetX =
-        action === 'keep' ? flyDistanceRef.current : -flyDistanceRef.current;
-      Animated.timing(pan, {
-        toValue: { x: targetX, y: 24 },
-        duration: 155,
-        useNativeDriver: true,
-      }).start(({ finished }) => {
-        if (finished) {
+        if (reduceMotionRef.current) {
           onSwipeRef.current(action);
-        } else {
-          isAnimatingOut.current = false;
+          return;
         }
-      });
-    };
 
-    useImperativeHandle(ref, () => ({
-      triggerSwipe: commitOut,
-    }));
+        const targetX =
+          action === 'keep' ? flyDistanceRef.current : -flyDistanceRef.current;
+        Animated.timing(pan, {
+          toValue: { x: targetX, y: 24 },
+          duration: 155,
+          useNativeDriver: true,
+        }).start(({ finished }) => {
+          if (finished) {
+            onSwipeRef.current(action);
+          } else {
+            isAnimatingOut.current = false;
+          }
+        });
+      };
 
-    const panResponder = useMemo(
-      () =>
-        PanResponder.create({
-          onStartShouldSetPanResponder: () => false,
-          onMoveShouldSetPanResponder: (_, gesture) =>
-            !isAnimatingOut.current &&
-            Math.abs(gesture.dx) > 8 &&
-            Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.1,
-          onPanResponderMove: (_, gesture) => {
-            pan.setValue({ x: gesture.dx, y: gesture.dy * 0.24 });
-          },
-          onPanResponderRelease: (_, gesture) => {
-            if (isAnimatingOut.current) return;
-            if (gesture.dx > SWIPE_THRESHOLD || gesture.vx > VELOCITY_THRESHOLD) {
-              commitOut('keep');
-            } else if (
-              gesture.dx < -SWIPE_THRESHOLD ||
-              gesture.vx < -VELOCITY_THRESHOLD
-            ) {
-              commitOut('delete');
-            } else if (reduceMotionRef.current) {
-              pan.setValue({ x: 0, y: 0 });
-            } else {
-              Animated.spring(pan, {
-                toValue: { x: 0, y: 0 },
-                friction: 7,
-                tension: 110,
-                useNativeDriver: true,
-              }).start();
-            }
-          },
-          onPanResponderTerminate: () => {
-            if (!isAnimatingOut.current) {
-              if (reduceMotionRef.current) {
+      useImperativeHandle(ref, () => ({
+        triggerSwipe: commitOut,
+      }));
+
+      const panResponder = useMemo(
+        () =>
+          PanResponder.create({
+            onStartShouldSetPanResponder: () => false,
+            onMoveShouldSetPanResponder: (_, gesture) =>
+              !isAnimatingOut.current &&
+              Math.abs(gesture.dx) > 8 &&
+              Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.1,
+            onPanResponderMove: (_, gesture) => {
+              pan.setValue({ x: gesture.dx, y: gesture.dy * 0.24 });
+            },
+            onPanResponderRelease: (_, gesture) => {
+              if (isAnimatingOut.current) return;
+              if (gesture.dx > SWIPE_THRESHOLD || gesture.vx > VELOCITY_THRESHOLD) {
+                commitOut('keep');
+              } else if (
+                gesture.dx < -SWIPE_THRESHOLD ||
+                gesture.vx < -VELOCITY_THRESHOLD
+              ) {
+                commitOut('trash');
+              } else if (reduceMotionRef.current) {
                 pan.setValue({ x: 0, y: 0 });
               } else {
                 Animated.spring(pan, {
@@ -148,195 +135,208 @@ export const SwipeCard = React.memo(
                   useNativeDriver: true,
                 }).start();
               }
-            }
-          },
-        }),
-      [pan],
-    );
+            },
+            onPanResponderTerminate: () => {
+              if (!isAnimatingOut.current) {
+                if (reduceMotionRef.current) {
+                  pan.setValue({ x: 0, y: 0 });
+                } else {
+                  Animated.spring(pan, {
+                    toValue: { x: 0, y: 0 },
+                    friction: 7,
+                    tension: 110,
+                    useNativeDriver: true,
+                  }).start();
+                }
+              }
+            },
+          }),
+        [pan],
+      );
 
-    const rotate = pan.x.interpolate({
-      inputRange: [-240, 0, 240],
-      outputRange: ['-7deg', '0deg', '7deg'],
-      extrapolate: 'clamp',
-    });
+      const rotate = pan.x.interpolate({
+        inputRange: [-240, 0, 240],
+        outputRange: ['-7deg', '0deg', '7deg'],
+        extrapolate: 'clamp',
+      });
 
-    const tossOpacity = pan.x.interpolate({
-      inputRange: [-120, -20, 0],
-      outputRange: [1, 0, 0],
-      extrapolate: 'clamp',
-    });
+      const tossOpacity = pan.x.interpolate({
+        inputRange: [-120, -20, 0],
+        outputRange: [1, 0, 0],
+        extrapolate: 'clamp',
+      });
 
-    const keepOpacity = pan.x.interpolate({
-      inputRange: [0, 20, 120],
-      outputRange: [0, 0, 1],
-      extrapolate: 'clamp',
-    });
+      const keepOpacity = pan.x.interpolate({
+        inputRange: [0, 20, 120],
+        outputRange: [0, 0, 1],
+        extrapolate: 'clamp',
+      });
 
-    const behindScale = pan.x.interpolate({
-      inputRange: [-150, 0, 150],
-      outputRange: [1, 0.96, 1],
-      extrapolate: 'clamp',
-    });
+      const behindScale = pan.x.interpolate({
+        inputRange: [-150, 0, 150],
+        outputRange: [1, 0.96, 1],
+        extrapolate: 'clamp',
+      });
 
-    const dims = useMemo(
-      () => formatDimensions(asset.width, asset.height),
-      [asset.height, asset.width],
-    );
-    const dateLabel = useMemo(
-      () => formatPhotoDate(asset.creationTime),
-      [asset.creationTime],
-    );
-    const assetSource = useMemo(
-      () => (typeof asset.uri === 'string' ? { uri: asset.uri } : asset.uri),
-      [asset.uri],
-    );
-    const nextAssetSource = useMemo(
-      () =>
-        nextAsset
-          ? typeof nextAsset.uri === 'string'
-            ? { uri: nextAsset.uri }
-            : nextAsset.uri
-          : undefined,
-      [nextAsset],
-    );
+      const dims = useMemo(
+        () => formatDimensions(asset.width, asset.height),
+        [asset.height, asset.width],
+      );
+      const dateLabel = useMemo(
+        () => formatPhotoDate(asset.creationTime),
+        [asset.creationTime],
+      );
+      const assetSource = useMemo(
+        () => (typeof asset.uri === 'string' ? { uri: asset.uri } : asset.uri),
+        [asset.uri],
+      );
+      const nextAssetSource = useMemo(
+        () =>
+          nextAsset
+            ? typeof nextAsset.uri === 'string'
+              ? { uri: nextAsset.uri }
+              : nextAsset.uri
+            : undefined,
+        [nextAsset],
+      );
 
-    return (
-      <View style={styles.stackContainer}>
-        {nextAsset && nextAssetSource ? (
+      return (
+        <View style={styles.stackContainer}>
+          {nextAsset && nextAssetSource ? (
+            <Animated.View
+              pointerEvents="none"
+              style={[
+                styles.card,
+                styles.backCard,
+                {
+                  backgroundColor: palette.surface,
+                  borderColor: palette.outline,
+                  transform: [{ scale: behindScale }],
+                },
+              ]}
+            >
+              <View style={[styles.photoFrame, { backgroundColor: palette.background }]}>
+                <Image
+                  source={nextAssetSource}
+                  recyclingKey={nextAsset.id}
+                  style={styles.image}
+                  contentFit="cover"
+                  cachePolicy="memory-disk"
+                  decodeFormat="rgb"
+                  priority="low"
+                />
+              </View>
+              <View style={styles.metaRow}>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.filename, { color: palette.inkMuted }]}
+                >
+                  {nextAsset.filename}
+                </Text>
+              </View>
+            </Animated.View>
+          ) : null}
+
           <Animated.View
-            pointerEvents="none"
+            {...panResponder.panHandlers}
             style={[
               styles.card,
-              styles.backCard,
               {
-                backgroundColor: palette.surface,
+                backgroundColor: palette.surfaceElevated,
                 borderColor: palette.outline,
-                transform: [{ scale: behindScale }],
+                transform: [
+                  { translateX: pan.x },
+                  { translateY: pan.y },
+                  { rotate },
+                ],
               },
             ]}
           >
-            <View style={[styles.photoFrame, { backgroundColor: palette.background }]}>
+            <Pressable
+              style={[styles.photoFrame, { backgroundColor: palette.background }]}
+              onPress={() => setContainMode((prev) => !prev)}
+              accessibilityRole="imagebutton"
+              accessibilityLabel={`Photo ${asset.filename}. Tap to toggle full frame or fill.`}
+            >
               <Image
-                source={nextAssetSource}
-                recyclingKey={nextAsset.id}
+                source={assetSource}
+                recyclingKey={asset.id}
                 style={styles.image}
-                contentFit="cover"
+                contentFit={containMode ? 'contain' : 'cover'}
                 cachePolicy="memory-disk"
-                decodeFormat="rgb"
-                priority="low"
+                priority="high"
+                transition={reduceMotionRef.current ? 0 : 90}
               />
-            </View>
+
+              <View
+                style={[
+                  styles.frameBadge,
+                  { backgroundColor: palette.frameBadgeBg },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.frameBadgeText,
+                    { color: palette.frameBadgeInk },
+                  ]}
+                >
+                  {frameTag}
+                </Text>
+              </View>
+
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.stamp,
+                  styles.stampRight,
+                  {
+                    borderColor: palette.toss,
+                    backgroundColor: palette.tossContainer,
+                    opacity: tossOpacity,
+                  },
+                ]}
+              >
+                <Text style={[styles.stampText, { color: palette.onToss }]}>
+                  TOSS
+                </Text>
+              </Animated.View>
+
+              <Animated.View
+                pointerEvents="none"
+                style={[
+                  styles.stamp,
+                  styles.stampLeft,
+                  {
+                    borderColor: palette.keep,
+                    backgroundColor: palette.keepContainer,
+                    opacity: keepOpacity,
+                  },
+                ]}
+              >
+                <Text style={[styles.stampText, { color: palette.onKeep }]}>
+                  KEEP
+                </Text>
+              </Animated.View>
+            </Pressable>
+
             <View style={styles.metaRow}>
               <Text
                 numberOfLines={1}
-                style={[styles.filename, { color: palette.inkMuted }]}
+                style={[styles.filename, { color: palette.ink }]}
               >
-                {nextAsset.filename}
+                {asset.filename}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[styles.metaDetail, { color: palette.inkMuted }]}
+              >
+                {dims ? `${dims} · ${dateLabel}` : dateLabel}
               </Text>
             </View>
           </Animated.View>
-        ) : null}
-
-        <Animated.View
-          {...panResponder.panHandlers}
-          style={[
-            styles.card,
-            {
-              backgroundColor: palette.surfaceElevated,
-              borderColor: palette.outline,
-              transform: [
-                { translateX: pan.x },
-                { translateY: pan.y },
-                { rotate },
-              ],
-            },
-          ]}
-        >
-          <Pressable
-            style={[styles.photoFrame, { backgroundColor: palette.background }]}
-            onPress={() => setContainMode((prev) => !prev)}
-            accessibilityRole="imagebutton"
-            accessibilityLabel={`Photo ${asset.filename}. Tap to toggle full frame or fill.`}
-          >
-            <Image
-              source={assetSource}
-              recyclingKey={asset.id}
-              style={styles.image}
-              contentFit={containMode ? 'contain' : 'cover'}
-              cachePolicy="memory-disk"
-              priority="high"
-              transition={reduceMotionRef.current ? 0 : 90}
-            />
-
-            <View
-              style={[
-                styles.frameBadge,
-                { backgroundColor: palette.frameBadgeBg },
-              ]}
-            >
-              <Text
-                style={[
-                  styles.frameBadgeText,
-                  { color: palette.frameBadgeInk },
-                ]}
-              >
-                {frameTag}
-              </Text>
-            </View>
-
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                styles.stamp,
-                styles.stampRight,
-                {
-                  borderColor: palette.toss,
-                  backgroundColor: palette.tossContainer,
-                  opacity: tossOpacity,
-                },
-              ]}
-            >
-              <Text style={[styles.stampText, { color: palette.onToss }]}>
-                TOSS
-              </Text>
-            </Animated.View>
-
-            <Animated.View
-              pointerEvents="none"
-              style={[
-                styles.stamp,
-                styles.stampLeft,
-                {
-                  borderColor: palette.keep,
-                  backgroundColor: palette.keepContainer,
-                  opacity: keepOpacity,
-                },
-              ]}
-            >
-              <Text style={[styles.stampText, { color: palette.onKeep }]}>
-                KEEP
-              </Text>
-            </Animated.View>
-          </Pressable>
-
-          <View style={styles.metaRow}>
-            <Text
-              numberOfLines={1}
-              style={[styles.filename, { color: palette.ink }]}
-            >
-              {asset.filename}
-            </Text>
-            <Text
-              numberOfLines={1}
-              style={[styles.metaDetail, { color: palette.inkMuted }]}
-            >
-              {dims ? `${dims} · ${dateLabel}` : dateLabel}
-            </Text>
-          </View>
-        </Animated.View>
-      </View>
-    );
-  },
+        </View>
+      );
+    },
   ),
 );
 
