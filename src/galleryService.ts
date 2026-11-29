@@ -2,18 +2,21 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as MediaLibrary from 'expo-media-library/legacy';
 import { Platform } from 'react-native';
 import {
+  BatchTrashResult,
   browseFolderAsync,
   canManageMedia,
   getFolderMediaAsync,
   getMediaFoldersAsync,
   isFlickTrashAvailable,
-  moveToTrashAsync,
+  moveBatchToTrashAsync,
   openManageMediaSettings,
   openMediaExternally,
-  TrashResult,
 } from '../modules/flick-trash';
 import { ThemePreference } from './theme';
 import {
+  BucketEntry,
+  KeptByFolderMap,
+  LEGACY_KEPT_FOLDER_KEY,
   MediaFilter,
   PhotoAsset,
   ScopeOption,
@@ -21,8 +24,9 @@ import {
 } from './triageEngine';
 
 const LEGACY_STORAGE_KEY = 'flick_triage_progress_v1';
-const META_STORAGE_KEY = 'flick_meta_v1';
-const ARCHIVED_STORAGE_KEY = 'flick_archived_kept_v1';
+const LEGACY_ARCHIVED_STORAGE_KEY = 'flick_archived_kept_v1';
+const META_STORAGE_KEY = 'flick_meta_v2';
+const KEPT_BY_FOLDER_KEY = 'flick_kept_by_folder_v2';
 const FETCH_PAGE_SIZE = 200;
 
 export type PageCursor =
@@ -30,7 +34,7 @@ export type PageCursor =
   | { kind: 'legacy'; after?: string };
 
 export interface SessionMeta {
-  sessionKeptIds: string[];
+  bucketEntries: BucketEntry[];
   doneFolderIds: string[];
   totalKeptCount: number;
   totalTrashedCount: number;
@@ -40,11 +44,11 @@ export interface SessionMeta {
 }
 
 export interface PersistedProgress extends SessionMeta {
-  archivedKeptIds: string[];
+  keptByFolder: KeptByFolderMap;
 }
 
 const DEFAULT_META: SessionMeta = {
-  sessionKeptIds: [],
+  bucketEntries: [],
   doneFolderIds: [],
   totalKeptCount: 0,
   totalTrashedCount: 0,
@@ -53,31 +57,78 @@ const DEFAULT_META: SessionMeta = {
   themePreference: 'system',
 };
 
+function sanitizeBucketEntries(raw: unknown): BucketEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: BucketEntry[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i] as Partial<BucketEntry>;
+    if (
+      entry &&
+      typeof entry.scopeId === 'string' &&
+      entry.asset &&
+      typeof entry.asset.id === 'string'
+    ) {
+      valid.push({ asset: entry.asset, scopeId: entry.scopeId });
+    }
+  }
+  return valid;
+}
+
 export async function loadProgress(): Promise<PersistedProgress> {
   try {
-    const [metaRaw, archivedRaw] = await AsyncStorage.multiGet([
-      META_STORAGE_KEY,
-      ARCHIVED_STORAGE_KEY,
-    ]);
-    const metaStr = metaRaw[1];
-    const archivedStr = archivedRaw[1];
+    const [metaV2Raw, keptMapRaw, metaV1Raw, archivedV1Raw, legacyRaw] =
+      await AsyncStorage.multiGet([
+        META_STORAGE_KEY,
+        KEPT_BY_FOLDER_KEY,
+        'flick_meta_v1',
+        LEGACY_ARCHIVED_STORAGE_KEY,
+        LEGACY_STORAGE_KEY,
+      ]);
 
-    if (metaStr || archivedStr) {
-      const parsedMeta = metaStr
-        ? (JSON.parse(metaStr) as Partial<
-            SessionMeta & { totalDeletedCount?: number }
-          >)
-        : {};
-      const parsedArchived = archivedStr ? (JSON.parse(archivedStr) as unknown) : [];
+    let keptByFolder: KeptByFolderMap = {};
+    if (keptMapRaw[1]) {
+      const parsed = JSON.parse(keptMapRaw[1]) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          if (Array.isArray(v)) {
+            keptByFolder[k] = v.filter((id): id is string => typeof id === 'string');
+          }
+        }
+      }
+    } else if (archivedV1Raw[1]) {
+      const parsedArchived = JSON.parse(archivedV1Raw[1]) as unknown;
+      if (Array.isArray(parsedArchived) && parsedArchived.length > 0) {
+        keptByFolder = {
+          [LEGACY_KEPT_FOLDER_KEY]: parsedArchived.filter(
+            (id): id is string => typeof id === 'string',
+          ),
+        };
+      }
+    }
+
+    const activeMetaStr = metaV2Raw[1] || metaV1Raw[1];
+    if (activeMetaStr) {
+      const parsedMeta = JSON.parse(activeMetaStr) as Partial<
+        SessionMeta & {
+          totalDeletedCount?: number;
+          sessionKeptIds?: string[];
+        }
+      >;
+      if (
+        Array.isArray(parsedMeta.sessionKeptIds) &&
+        parsedMeta.sessionKeptIds.length > 0
+      ) {
+        const existingLegacy = new Set(keptByFolder[LEGACY_KEPT_FOLDER_KEY] ?? []);
+        for (const id of parsedMeta.sessionKeptIds) {
+          if (typeof id === 'string') existingLegacy.add(id);
+        }
+        keptByFolder[LEGACY_KEPT_FOLDER_KEY] = Array.from(existingLegacy);
+      }
       const pref = parsedMeta.themePreference;
       const mf = parsedMeta.mediaFilter;
       return {
-        archivedKeptIds: Array.isArray(parsedArchived)
-          ? (parsedArchived as string[])
-          : [],
-        sessionKeptIds: Array.isArray(parsedMeta.sessionKeptIds)
-          ? parsedMeta.sessionKeptIds
-          : [],
+        keptByFolder,
+        bucketEntries: sanitizeBucketEntries(parsedMeta.bucketEntries),
         doneFolderIds: Array.isArray(parsedMeta.doneFolderIds)
           ? parsedMeta.doneFolderIds
           : [],
@@ -97,15 +148,17 @@ export async function loadProgress(): Promise<PersistedProgress> {
       };
     }
 
-    const legacyRaw = await AsyncStorage.getItem(LEGACY_STORAGE_KEY);
-    if (!legacyRaw) return { ...DEFAULT_META, archivedKeptIds: [] };
-    const legacy = JSON.parse(legacyRaw) as Partial<
+    if (!legacyRaw[1]) return { ...DEFAULT_META, keptByFolder };
+    const legacy = JSON.parse(legacyRaw[1]) as Partial<
       SessionMeta & { keptIds?: string[]; totalDeletedCount?: number }
     >;
+    if (Array.isArray(legacy.keptIds) && legacy.keptIds.length > 0) {
+      keptByFolder[LEGACY_KEPT_FOLDER_KEY] = legacy.keptIds;
+    }
     const pref = legacy.themePreference;
     return {
-      archivedKeptIds: Array.isArray(legacy.keptIds) ? legacy.keptIds : [],
-      sessionKeptIds: [],
+      keptByFolder,
+      bucketEntries: [],
       doneFolderIds: [],
       totalKeptCount:
         typeof legacy.totalKeptCount === 'number' ? legacy.totalKeptCount : 0,
@@ -120,7 +173,7 @@ export async function loadProgress(): Promise<PersistedProgress> {
       themePreference: pref === 'dark' || pref === 'light' ? pref : 'system',
     };
   } catch {
-    return { ...DEFAULT_META, archivedKeptIds: [] };
+    return { ...DEFAULT_META, keptByFolder: {} };
   }
 }
 
@@ -128,13 +181,13 @@ export async function saveSessionMeta(meta: SessionMeta): Promise<void> {
   try {
     await AsyncStorage.setItem(META_STORAGE_KEY, JSON.stringify(meta));
   } catch {
-    // Non-fatal: keep in-memory session flowing even if storage quota is tight.
+    // Non-fatal
   }
 }
 
-export async function saveArchivedKeptIds(archivedIds: string[]): Promise<void> {
+export async function saveKeptByFolder(keptByFolder: KeptByFolderMap): Promise<void> {
   try {
-    await AsyncStorage.setItem(ARCHIVED_STORAGE_KEY, JSON.stringify(archivedIds));
+    await AsyncStorage.setItem(KEPT_BY_FOLDER_KEY, JSON.stringify(keptByFolder));
   } catch {
     // Non-fatal
   }
@@ -259,6 +312,7 @@ export interface PageFetchResult {
   cursor?: PageCursor;
   hasNextPage: boolean;
   totalCount: number;
+  unskippedTotalCount: number;
 }
 
 export async function fetchUntriagedPage(params: {
@@ -309,6 +363,7 @@ export async function fetchUntriagedPage(params: {
       cursor: { kind: 'native', lastDateSec, lastId },
       hasNextPage,
       totalCount: initialTotal,
+      unskippedTotalCount: initialTotal,
     };
   }
 
@@ -364,19 +419,25 @@ export async function fetchUntriagedPage(params: {
     cursor: { kind: 'legacy', after },
     hasNextPage,
     totalCount,
+    unskippedTotalCount: totalCount,
   };
 }
 
 /**
- * Sends a single item strictly to Android Recycle Bin / Trash via MediaStore.createTrashRequest.
- * Never permanently deletes. On Android < 11 returns 'unsupported'.
+ * Moves a whole Bucket of items strictly to Android Recycle Bin / Trash via
+ * batched MediaStore.createTrashRequest. Never permanently deletes.
  */
-export async function trashAsset(
-  assetId: string,
+export async function trashAssetBatch(
+  assetIds: string[],
   isDemoMode: boolean,
-): Promise<TrashResult> {
-  if (isDemoMode || Platform.OS === 'web') return 'trashed';
-  return moveToTrashAsync(assetId);
+): Promise<BatchTrashResult> {
+  if (assetIds.length === 0) {
+    return { status: 'trashed', trashedIds: [], notFoundIds: [] };
+  }
+  if (isDemoMode || Platform.OS === 'web') {
+    return { status: 'trashed', trashedIds: assetIds, notFoundIds: [] };
+  }
+  return moveBatchToTrashAsync(assetIds);
 }
 
 export { canManageMedia, openManageMediaSettings, openMediaExternally };
