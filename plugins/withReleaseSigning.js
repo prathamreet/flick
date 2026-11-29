@@ -1,10 +1,27 @@
-const { withAppBuildGradle } = require('expo/config-plugins');
+const { withAppBuildGradle, withGradleProperties } = require('expo/config-plugins');
 
 /**
- * Configures Android release signing from CI environment variables so every
- * APK built from main shares the same signing certificate and updates cleanly.
+ * Configures Android release signing from CI environment variables and trims
+ * unused Fresco GIF/WebP decoders so release APKs stay small and updatable.
  */
 module.exports = function withReleaseSigning(config) {
+  config = withGradleProperties(config, (mod) => {
+    const overrides = {
+      'expo.gif.enabled': 'false',
+      'expo.webp.enabled': 'false',
+      'android.enableShrinkResourcesInReleaseBuilds': 'true',
+      'EX_DEV_CLIENT_NETWORK_INSPECTOR': 'false',
+    };
+    const items = mod.modResults.filter(
+      (item) => !(item.type === 'property' && item.key in overrides),
+    );
+    for (const [key, value] of Object.entries(overrides)) {
+      items.push({ type: 'property', key, value });
+    }
+    mod.modResults = items;
+    return mod;
+  });
+
   return withAppBuildGradle(config, (mod) => {
     let contents = mod.modResults.contents;
 
