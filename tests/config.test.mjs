@@ -7,7 +7,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const rootDir = path.resolve(import.meta.dirname, '..');
 
-test('app.json and app.config.js enforce minimal Android permissions and CI version overrides', () => {
+test('app.json and app.config.js enforce photo+video access, minimal blocked permissions, and CI version overrides', () => {
   const appJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'app.json'), 'utf8'));
   const appConfigFn = require(path.join(rootDir, 'app.config.js'));
 
@@ -19,7 +19,6 @@ test('app.json and app.config.js enforce minimal Android permissions and CI vers
     'android.permission.RECORD_AUDIO',
     'android.permission.ACCESS_FINE_LOCATION',
     'android.permission.ACCESS_COARSE_LOCATION',
-    'android.permission.READ_MEDIA_VIDEO',
     'android.permission.READ_MEDIA_AUDIO',
   ]) {
     assert.ok(
@@ -27,6 +26,17 @@ test('app.json and app.config.js enforce minimal Android permissions and CI vers
       `Expected ${blocked} to remain blocked`,
     );
   }
+  assert.equal(
+    appJson.expo.android.blockedPermissions.includes('android.permission.READ_MEDIA_VIDEO'),
+    false,
+    'READ_MEDIA_VIDEO must not be blocked when video triage is enabled',
+  );
+
+  const mediaPlugin = appJson.expo.plugins.find(
+    (entry) => Array.isArray(entry) && entry[0] === 'expo-media-library',
+  );
+  assert.ok(mediaPlugin);
+  assert.deepEqual(mediaPlugin[1].granularPermissions, ['photo', 'video']);
 
   process.env.ANDROID_VERSION_CODE = '77';
   process.env.ANDROID_VERSION_NAME = '1.0.77';
@@ -38,6 +48,35 @@ test('app.json and app.config.js enforce minimal Android permissions and CI vers
     delete process.env.ANDROID_VERSION_CODE;
     delete process.env.ANDROID_VERSION_NAME;
   }
+});
+
+test('native trash module uses MediaStore.createTrashRequest and exposes no permanent delete or untrash command', () => {
+  const ktSrc = fs.readFileSync(
+    path.join(
+      rootDir,
+      'modules',
+      'flick-trash',
+      'android',
+      'src',
+      'main',
+      'java',
+      'expo',
+      'modules',
+      'flicktrash',
+      'FlickTrashModule.kt',
+    ),
+    'utf8',
+  );
+  const gallerySrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'galleryService.ts'),
+    'utf8',
+  );
+
+  assert.match(ktSrc, /MediaStore\.createTrashRequest\(/);
+  assert.equal(ktSrc.includes('createDeleteRequest'), false);
+  assert.equal(/createTrashRequest\([^)]*,\s*false\s*\)/.test(ktSrc), false);
+  assert.equal(gallerySrc.includes('deleteAssetsAsync'), false);
+  assert.match(gallerySrc, /moveToTrashAsync/);
 });
 
 test('withReleaseSigning targets release buildType without altering debug signing', () => {
@@ -102,7 +141,7 @@ test('withReleaseSigning targets release buildType without altering debug signin
   assert.equal(propMap['EX_DEV_CLIENT_NETWORK_INSPECTOR'], 'false');
 });
 
-test('source files avoid bloated @expo/vector-icons barrel import', () => {
+test('source files avoid barrel icon imports and legacy batch size settings', () => {
   const srcFiles = [];
   const walk = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -119,6 +158,11 @@ test('source files avoid bloated @expo/vector-icons barrel import', () => {
       /from\s+['"]@expo\/vector-icons['"]/.test(content),
       false,
       `${path.relative(rootDir, file)} should import @expo/vector-icons/Ionicons directly`,
+    );
+    assert.equal(
+      /Batch Size|BATCH_SIZE_OPTIONS|batchSize/i.test(content),
+      false,
+      `${path.relative(rootDir, file)} must not contain batch size controls`,
     );
   }
 });
