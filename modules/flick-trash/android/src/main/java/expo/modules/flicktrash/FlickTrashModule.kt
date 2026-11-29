@@ -24,6 +24,8 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.providers.AppContextProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.Serializable
@@ -80,6 +82,7 @@ class FlickTrashModule : Module() {
 
   private lateinit var trashLauncher: AppContextActivityResultLauncher<TrashContractInput, Boolean>
   private lateinit var folderLauncher: AppContextActivityResultLauncher<FolderPickerInput, String?>
+  private val launcherMutex = Mutex()
 
   override fun definition() = ModuleDefinition {
     Name("FlickTrash")
@@ -105,19 +108,30 @@ class FlickTrashModule : Module() {
       val intent = Intent(Settings.ACTION_REQUEST_MANAGE_MEDIA).apply {
         data = Uri.parse("package:${context.packageName}")
       }
-      activity.startActivity(intent)
-      true
+      try {
+        activity.startActivity(intent)
+        true
+      } catch (_: Exception) {
+        false
+      }
     }
 
     AsyncFunction("openMediaAsync") { uriString: String, mediaType: String ->
+      if (!uriString.startsWith("content://media/")) {
+        return@AsyncFunction false
+      }
       val activity = appContext.currentActivity ?: return@AsyncFunction false
       val mime = if (mediaType == "video") "video/*" else "image/*"
       val intent = Intent(Intent.ACTION_VIEW).apply {
         setDataAndType(Uri.parse(uriString), mime)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
-      activity.startActivity(intent)
-      true
+      try {
+        activity.startActivity(intent)
+        true
+      } catch (_: Exception) {
+        false
+      }
     }
 
     AsyncFunction("moveToTrashAsync") Coroutine { assetId: String ->
@@ -147,7 +161,9 @@ class FlickTrashModule : Module() {
         }
       }
 
-      val accepted = trashLauncher.launch(TrashContractInput(listOf(mediaUri.toString())))
+      val accepted = launcherMutex.withLock {
+        trashLauncher.launch(TrashContractInput(listOf(mediaUri.toString())))
+      }
       if (accepted) "trashed" else "cancelled"
     }
 
@@ -158,7 +174,9 @@ class FlickTrashModule : Module() {
     }
 
     AsyncFunction("browseFolderAsync") Coroutine { mediaFilter: String ->
-      val treeUriString = folderLauncher.launch(FolderPickerInput()) ?: return@Coroutine null
+      val treeUriString = launcherMutex.withLock {
+        folderLauncher.launch(FolderPickerInput())
+      } ?: return@Coroutine null
       withContext(Dispatchers.IO) {
         inspectPickedTreeFolder(treeUriString, mediaFilter)
       }
@@ -170,7 +188,7 @@ class FlickTrashModule : Module() {
           folderId = folderId,
           sortOrder = sortOrder,
           mediaFilter = mediaFilter,
-          limit = limit,
+          limit = limit.coerceIn(1, 500),
           afterDateSec = afterDateSec.toLong(),
           afterId = afterId.toLong()
         )
@@ -215,6 +233,7 @@ class FlickTrashModule : Module() {
   }
 
   private fun resolveMediaUri(assetId: String): Uri? {
+    val numericId = assetId.toLongOrNull() ?: return null
     val projection = arrayOf(
       MediaStore.Files.FileColumns._ID,
       MediaStore.Files.FileColumns.MEDIA_TYPE
@@ -223,7 +242,7 @@ class FlickTrashModule : Module() {
       externalFilesUri(),
       projection,
       "${MediaStore.Files.FileColumns._ID} = ?",
-      arrayOf(assetId),
+      arrayOf(numericId.toString()),
       null
     )?.use { cursor ->
       if (!cursor.moveToFirst()) return null
