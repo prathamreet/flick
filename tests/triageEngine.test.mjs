@@ -2,15 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   appendUniqueAssets,
-  commitSessionReview,
   createInitialTriageState,
   formatFrameCounter,
   formatFrameTag,
   getEffectiveBatchSize,
-  getPendingDeleteAssets,
-  isBatchComplete,
   swipeTopPhoto,
-  toggleRescueAsset,
   undoLastSwipe,
 } from '../src/triageEngine.ts';
 
@@ -25,74 +21,43 @@ function makeAssets(count, prefix = 'a') {
   }));
 }
 
-test('swipe left marks for delete, swipe right keeps, and undo restores cleanly', () => {
+test('left swipe trashes immediately, right keeps, undo restores cleanly', () => {
   let state = createInitialTriageState(0, 0, 50);
   state = { ...state, queue: makeAssets(3) };
 
-  state = swipeTopPhoto(state, 'delete');
+  // Left swipe → trash
+  state = swipeTopPhoto(state, 'trash');
   assert.equal(state.queue.length, 2);
-  assert.equal(state.markedForDelete.length, 1);
-  assert.equal(state.markedForDelete[0].id, 'a-1');
+  assert.equal(state.totalTrashedCount, 1);
+  assert.equal(state.history[0].action, 'trash');
+  assert.equal(state.history[0].asset.id, 'a-1');
   assert.equal(state.batchReviewedCount, 1);
 
+  // Right swipe → keep
   state = swipeTopPhoto(state, 'keep');
   assert.equal(state.queue.length, 1);
   assert.deepEqual(state.sessionKeptIds, ['a-2']);
   assert.equal(state.totalKeptCount, 1);
   assert.equal(state.batchReviewedCount, 2);
 
+  // Undo keep
   state = undoLastSwipe(state);
   assert.equal(state.queue[0].id, 'a-2');
   assert.deepEqual(state.sessionKeptIds, []);
   assert.equal(state.totalKeptCount, 0);
   assert.equal(state.batchReviewedCount, 1);
 
+  // Undo trash → photo back in queue, count decremented
   state = undoLastSwipe(state);
   assert.equal(state.queue[0].id, 'a-1');
-  assert.equal(state.markedForDelete.length, 0);
+  assert.equal(state.totalTrashedCount, 0);
   assert.equal(state.batchReviewedCount, 0);
 });
 
-test('end-of-session review supports rescuing photos and archiving kept IDs', () => {
-  let state = createInitialTriageState(0, 0, 3);
-  state = { ...state, queue: makeAssets(3) };
-
-  state = swipeTopPhoto(state, 'delete');
-  state = swipeTopPhoto(state, 'delete');
-  state = swipeTopPhoto(state, 'keep');
-  assert.equal(isBatchComplete(state, true), true);
-
-  state = toggleRescueAsset(state, 'a-1');
-  const pending = getPendingDeleteAssets(state);
-  assert.deepEqual(
-    pending.map((a) => a.id),
-    ['a-2'],
-  );
-
-  const committed = commitSessionReview(state, ['a-2']);
-  assert.deepEqual(committed.newlyArchivedKeptIds.sort(), ['a-1', 'a-3']);
-  assert.equal(committed.state.batchNumber, 2);
-  assert.equal(committed.state.batchReviewedCount, 0);
-  assert.equal(committed.state.markedForDelete.length, 0);
-  assert.deepEqual(committed.state.sessionKeptIds, []);
-  assert.equal(committed.state.totalDeletedCount, 1);
-  assert.equal(committed.state.totalKeptCount, 2);
-});
-
-test('cancelled deletion keeps unrescued marked items intact', () => {
-  let state = createInitialTriageState(0, 0, 3);
-  state = { ...state, queue: makeAssets(2) };
-  state = swipeTopPhoto(state, 'delete');
-  state = swipeTopPhoto(state, 'delete');
-  state = toggleRescueAsset(state, 'a-1');
-
-  // If a-2 failed/was not deleted while a-1 was rescued:
-  const committed = commitSessionReview(state, []);
-  assert.deepEqual(committed.newlyArchivedKeptIds, ['a-1']);
-  assert.deepEqual(
-    committed.state.markedForDelete.map((a) => a.id),
-    ['a-2'],
-  );
+test('undo on empty history is a no-op', () => {
+  const state = createInitialTriageState(0, 0, 50);
+  const after = undoLastSwipe(state);
+  assert.equal(after, state);
 });
 
 test('appendUniqueAssets skips already triaged or queued IDs across pages', () => {
@@ -118,4 +83,17 @@ test('frame tags, counters, and effective batch size format accurately', () => {
   };
   assert.equal(getEffectiveBatchSize(smallRoll, false), 12);
   assert.equal(getEffectiveBatchSize(smallRoll, true), 50);
+});
+
+test('totalTrashedCount and totalKeptCount are independent', () => {
+  let state = createInitialTriageState(5, 3, 50);
+  state = { ...state, queue: makeAssets(2) };
+
+  state = swipeTopPhoto(state, 'trash');
+  assert.equal(state.totalTrashedCount, 4);
+  assert.equal(state.totalKeptCount, 5);
+
+  state = swipeTopPhoto(state, 'keep');
+  assert.equal(state.totalKeptCount, 6);
+  assert.equal(state.totalTrashedCount, 4);
 });
