@@ -106,3 +106,13 @@ test('source files avoid bloated @expo/vector-icons barrel import', () => {
     );
   }
 });
+
+test('GitHub Actions workflow has unique top-level job keys', () => {
+  const wf = fs.readFileSync(
+    path.join(rootDir, '.github', 'workflows', 'android-apk.yml'),
+    'utf8',
+  );
+  const jobsBlock = wf.split(/\r?\njobs:\r?\n/)[1] || '';
+  const jobNames = Array.from(jobsBlock.matchAll(/^  ([a-zA-Z0-9_-]+):/gm), (m) => m[1]);
+  assert.deepEqual(jobNames, ['verify', 'build-apk']);
+});
