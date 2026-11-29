@@ -160,6 +160,104 @@ export function commitBucketTrash(
   };
 }
 
+function matchesScopeEntry(entry: BucketEntry, activeScopeId: string): boolean {
+  return (
+    activeScopeId === 'all' ||
+    entry.scopeId === activeScopeId ||
+    entry.asset.albumId === activeScopeId
+  );
+}
+
+/**
+ * Rescues a single item out of the Trash Bucket before sending to Android Recycle Bin.
+ * If the rescued item belongs to the currently open folder, restores it to the front
+ * of the queue so the user can immediately keep or re-triage it.
+ */
+export function rescueFromBucket(
+  state: TriageState,
+  assetId: string,
+  activeScopeId = 'all',
+): TriageState {
+  const target = state.bucket.find((entry) => entry.asset.id === assetId);
+  if (!target) return state;
+
+  const nextBucket = state.bucket.filter((entry) => entry.asset.id !== assetId);
+  const belongsToCurrentScope = matchesScopeEntry(target, activeScopeId);
+  const alreadyQueued = state.queue.some((item) => item.id === assetId);
+  const nextQueue =
+    belongsToCurrentScope && !alreadyQueued
+      ? [target.asset, ...state.queue]
+      : state.queue;
+
+  return {
+    ...state,
+    queue: nextQueue,
+    bucket: nextBucket,
+    folderTrashedCount: belongsToCurrentScope
+      ? Math.max(0, state.folderTrashedCount - 1)
+      : state.folderTrashedCount,
+    folderReviewedCount: belongsToCurrentScope
+      ? Math.max(0, state.folderReviewedCount - 1)
+      : state.folderReviewedCount,
+  };
+}
+
+/**
+ * Clears all items out of the Trash Bucket without trashing anything on disk.
+ * Any items belonging to the currently active folder are restored to the queue.
+ */
+export function clearBucket(
+  state: TriageState,
+  activeScopeId = 'all',
+): TriageState {
+  if (state.bucket.length === 0) return state;
+  const queuedIds = new Set(state.queue.map((item) => item.id));
+  const restoredForScope: PhotoAsset[] = [];
+
+  for (let i = 0; i < state.bucket.length; i++) {
+    const entry = state.bucket[i];
+    if (matchesScopeEntry(entry, activeScopeId) && !queuedIds.has(entry.asset.id)) {
+      queuedIds.add(entry.asset.id);
+      restoredForScope.push(entry.asset);
+    }
+  }
+
+  return {
+    ...state,
+    queue:
+      restoredForScope.length > 0
+        ? [...restoredForScope, ...state.queue]
+        : state.queue,
+    bucket: [],
+    folderTrashedCount: Math.max(0, state.folderTrashedCount - restoredForScope.length),
+    folderReviewedCount: Math.max(0, state.folderReviewedCount - restoredForScope.length),
+  };
+}
+
+export function removeKeptIdForFolder(
+  keptByFolder: KeptByFolderMap,
+  folderId: string,
+  assetId: string,
+): KeptByFolderMap {
+  if (!assetId) return keptByFolder;
+  const key = folderId || 'all';
+  let next: KeptByFolderMap | null = null;
+
+  for (const targetKey of [key, LEGACY_KEPT_FOLDER_KEY]) {
+    const list = keptByFolder[targetKey];
+    if (!list || !list.includes(assetId)) continue;
+    if (!next) next = { ...keptByFolder };
+    const filtered = list.filter((id) => id !== assetId);
+    if (filtered.length > 0) {
+      next[targetKey] = filtered;
+    } else {
+      delete next[targetKey];
+    }
+  }
+
+  return next ?? keptByFolder;
+}
+
 export function mergeKeptForFolder(
   keptByFolder: KeptByFolderMap,
   folderId: string,
@@ -281,7 +379,7 @@ export function mergeScopesPreservingZero(
   for (let i = 0; i < previousScopes.length; i++) {
     const prev = previousScopes[i];
     if (prev.id === 'all' || freshIds.has(prev.id)) continue;
-    if (prev.id === activeScopeId || prev.count === 0 || prev.count > 0) {
+    if (prev.id === activeScopeId || prev.count >= 0) {
       preservedZero.push({
         ...prev,
         count: 0,
@@ -322,6 +420,15 @@ export function formatPhotoDate(timestampMs: number): string {
     day: 'numeric',
     year: 'numeric',
   });
+}
+
+export function chunkArray<T>(items: readonly T[], chunkSize: number): T[][] {
+  if (chunkSize <= 0 || items.length === 0) return [];
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
 }
 
 export function formatDimensions(width: number, height: number): string {
