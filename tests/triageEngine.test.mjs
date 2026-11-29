@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   appendUniqueAssets,
+  chunkArray,
+  clearBucket,
   clearKeptForFolder,
   commitBucketTrash,
   countAllKeptIds,
@@ -13,6 +15,8 @@ import {
   LEGACY_KEPT_FOLDER_KEY,
   mergeKeptForFolder,
   mergeScopesPreservingZero,
+  removeKeptIdForFolder,
+  rescueFromBucket,
   swipeTopPhoto,
   toggleDoneFolderId,
   undoLastKeep,
@@ -143,4 +147,87 @@ test('folders with 0 remaining items stay visible and done state toggles cleanly
 
   done = toggleDoneFolderId(done, 'screenshots');
   assert.deepEqual(done, []);
+});
+
+test('rescueFromBucket and clearBucket safely restore items out of Trash Bucket without trashing', () => {
+  let state = createInitialTriageState(0, 5);
+  const camAssets = makeAssets(3, 'c', 'camera');
+  const scrAssets = makeAssets(2, 's', 'screenshots');
+  state = { ...state, queue: camAssets };
+
+  // Trash c-1 and c-2 into bucket, plus an existing screenshots entry in bucket
+  state = swipeTopPhoto(state, 'trash', 'camera');
+  state = swipeTopPhoto(state, 'trash', 'camera');
+  state = {
+    ...state,
+    bucket: [...state.bucket, { asset: scrAssets[0], scopeId: 'screenshots' }],
+  };
+
+  assert.equal(state.bucket.length, 3);
+  assert.equal(state.folderTrashedCount, 2);
+  assert.equal(state.folderReviewedCount, 2);
+
+  // Rescue c-1 while viewing camera -> restored to front of camera queue
+  state = rescueFromBucket(state, 'c-1', 'camera');
+  assert.equal(state.bucket.length, 2);
+  assert.equal(state.queue[0].id, 'c-1');
+  assert.equal(state.folderTrashedCount, 1);
+  assert.equal(state.folderReviewedCount, 1);
+  assert.equal(state.totalTrashedCount, 5);
+
+  // Rescuing screenshots item while viewing camera removes from bucket without injecting into camera queue
+  state = rescueFromBucket(state, 's-1', 'camera');
+  assert.equal(state.bucket.length, 1);
+  assert.equal(state.queue.some((a) => a.id === 's-1'), false);
+
+  // Clear remaining bucket restores c-2 to camera queue
+  state = clearBucket(state, 'camera');
+  assert.equal(state.bucket.length, 0);
+  assert.equal(state.queue[0].id, 'c-2');
+  assert.equal(state.totalTrashedCount, 5);
+});
+
+test('removeKeptIdForFolder reverts flushed keep IDs cleanly on Undo Keep', () => {
+  let kept = mergeKeptForFolder({}, 'camera', ['c-1', 'c-2']);
+  kept[LEGACY_KEPT_FOLDER_KEY] = ['c-2', 'old-1'];
+
+  // Removing c-2 drops it from both folder key and legacy key while keeping c-1 and old-1
+  const updated = removeKeptIdForFolder(kept, 'camera', 'c-2');
+  assert.deepEqual(updated.camera, ['c-1']);
+  assert.deepEqual(updated[LEGACY_KEPT_FOLDER_KEY], ['old-1']);
+
+  // Removing last ID deletes the folder entry cleanly
+  const cleared = removeKeptIdForFolder(updated, 'camera', 'c-1');
+  assert.equal(cleared.camera, undefined);
+  assert.equal(removeKeptIdForFolder(cleared, 'camera', 'missing'), cleared);
+});
+
+test('partial commitBucketTrash removes trashed and missing IDs while preserving remaining bucket items', () => {
+  const assets = makeAssets(4, 'p', 'camera');
+  let state = createInitialTriageState(0, 10, [
+    { asset: assets[0], scopeId: 'camera' },
+    { asset: assets[1], scopeId: 'camera' },
+    { asset: assets[2], scopeId: 'camera' },
+    { asset: assets[3], scopeId: 'camera' },
+  ]);
+
+  // p-1 moved to Recycle Bin, p-2 already deleted externally, p-3 & p-4 remain after chunk cancel
+  state = commitBucketTrash(state, ['p-1'], ['p-2']);
+  assert.deepEqual(
+    state.bucket.map((b) => b.asset.id),
+    ['p-3', 'p-4'],
+  );
+  assert.equal(state.totalTrashedCount, 11);
+});
+
+test('chunkArray splits large bucket arrays cleanly without drops or duplicates', () => {
+  assert.deepEqual(chunkArray([], 400), []);
+  assert.deepEqual(chunkArray([1, 2, 3], 0), []);
+  const items = Array.from({ length: 1005 }, (_, i) => i);
+  const chunks = chunkArray(items, 400);
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[0].length, 400);
+  assert.equal(chunks[1].length, 400);
+  assert.equal(chunks[2].length, 205);
+  assert.deepEqual(chunks.flat(), items);
 });
