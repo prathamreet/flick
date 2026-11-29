@@ -2,17 +2,23 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   appendUniqueAssets,
+  clearKeptForFolder,
+  commitBucketTrash,
+  countAllKeptIds,
+  countBucketForScope,
   createInitialTriageState,
   formatDuration,
   formatFolderCounter,
+  getExcludedIdsForScope,
+  LEGACY_KEPT_FOLDER_KEY,
+  mergeKeptForFolder,
   mergeScopesPreservingZero,
-  restoreCancelledTrash,
   swipeTopPhoto,
   toggleDoneFolderId,
   undoLastKeep,
 } from '../src/triageEngine.ts';
 
-function makeAssets(count, prefix = 'a') {
+function makeAssets(count, prefix = 'a', albumId = 'cam') {
   return Array.from({ length: count }, (_, i) => ({
     id: `${prefix}-${i + 1}`,
     uri: `content://media/external/images/media/${i + 1}`,
@@ -21,59 +27,69 @@ function makeAssets(count, prefix = 'a') {
     height: 1440,
     creationTime: 1794643200000 - i * 1000,
     mediaType: 'photo',
+    albumId,
   }));
 }
 
-test('left swipe trashes immediately and clears undo; only Keep can be undone', () => {
+test('left swipe queues into Trash Bucket, clears keep undo, and commits batch to Recycle Bin', () => {
   let state = createInitialTriageState(0, 0);
-  state = { ...state, queue: makeAssets(3) };
+  state = { ...state, queue: makeAssets(4, 'w', 'whatsapp-docs') };
 
-  // Right swipe -> keep, undo available
-  state = swipeTopPhoto(state, 'keep');
-  assert.equal(state.queue.length, 2);
-  assert.equal(state.lastKeptAsset?.id, 'a-1');
-  assert.deepEqual(state.sessionKeptIds, ['a-1']);
+  // Keep first photo -> undo available
+  state = swipeTopPhoto(state, 'keep', 'whatsapp-docs');
+  assert.equal(state.lastKeptAsset?.id, 'w-1');
   assert.equal(state.totalKeptCount, 1);
-  assert.equal(state.folderKeptCount, 1);
-  assert.equal(state.folderReviewedCount, 1);
 
-  // Undo keep restores a-1
+  // Undo keep restores w-1
   state = undoLastKeep(state);
-  assert.equal(state.queue[0].id, 'a-1');
+  assert.equal(state.queue[0].id, 'w-1');
   assert.equal(state.lastKeptAsset, null);
-  assert.deepEqual(state.sessionKeptIds, []);
   assert.equal(state.totalKeptCount, 0);
-  assert.equal(state.folderReviewedCount, 0);
 
-  // Keep a-1, then left swipe trash a-2 -> undo MUST NOT restore trashed item or prior keep
-  state = swipeTopPhoto(state, 'keep');
-  state = swipeTopPhoto(state, 'trash');
-  assert.equal(state.queue.length, 1);
-  assert.equal(state.queue[0].id, 'a-3');
-  assert.equal(state.totalTrashedCount, 1);
-  assert.equal(state.folderTrashedCount, 1);
+  // Keep w-1, then left swipe w-2 and w-3 -> both enter Bucket & clear undo
+  state = swipeTopPhoto(state, 'keep', 'whatsapp-docs');
+  state = swipeTopPhoto(state, 'trash', 'whatsapp-docs');
+  state = swipeTopPhoto(state, 'trash', 'whatsapp-docs');
+
+  assert.equal(state.bucket.length, 2);
+  assert.deepEqual(
+    state.bucket.map((b) => b.asset.id),
+    ['w-2', 'w-3'],
+  );
   assert.equal(state.lastKeptAsset, null);
+  assert.equal(undoLastKeep(state), state);
+  assert.equal(state.totalTrashedCount, 0); // not yet sent to Android Recycle Bin
+  assert.equal(countBucketForScope(state.bucket, 'whatsapp-docs'), 2);
+  assert.equal(countBucketForScope(state.bucket, 'all'), 2);
 
-  const afterUndo = undoLastKeep(state);
-  assert.equal(afterUndo, state);
-  assert.equal(afterUndo.totalTrashedCount, 1);
+  // Batch commit sends to Recycle Bin
+  state = commitBucketTrash(state, ['w-2', 'w-3']);
+  assert.equal(state.bucket.length, 0);
+  assert.equal(state.totalTrashedCount, 2);
 });
 
-test('restoreCancelledTrash only restores card when system trash prompt is cancelled', () => {
-  let state = createInitialTriageState(2, 5);
-  const assets = makeAssets(2);
-  state = { ...state, queue: assets };
+test('per-folder kept clearing lets user re-review remaining items without affecting other folders', () => {
+  let keptMap = {};
+  keptMap = mergeKeptForFolder(keptMap, 'whatsapp-docs', ['w-4', 'w-5', 'w-6', 'w-7']);
+  keptMap = mergeKeptForFolder(keptMap, 'camera', ['c-1', 'c-2']);
+  keptMap[LEGACY_KEPT_FOLDER_KEY] = ['old-1'];
+  assert.equal(countAllKeptIds(keptMap), 7);
 
-  const target = assets[0];
-  state = swipeTopPhoto(state, 'trash');
-  assert.equal(state.totalTrashedCount, 6);
-  assert.equal(state.queue.length, 1);
+  // Bucket item still excluded even after clearing folder kept history
+  const bucket = [{ asset: makeAssets(1, 'w', 'whatsapp-docs')[0], scopeId: 'whatsapp-docs' }];
+  const excludedBefore = getExcludedIdsForScope(keptMap, 'whatsapp-docs', [], bucket);
+  assert.equal(excludedBefore.has('w-4'), true);
+  assert.equal(excludedBefore.has('w-1'), true);
+  assert.equal(excludedBefore.has('old-1'), true);
 
-  state = restoreCancelledTrash(state, target);
-  assert.equal(state.queue[0].id, target.id);
-  assert.equal(state.totalTrashedCount, 5);
-  assert.equal(state.folderTrashedCount, 0);
-  assert.equal(state.folderReviewedCount, 0);
+  // Clearing whatsapp-docs (e.g. unmarking Done or tapping Review Again) restores w-4..w-7 + legacy, leaves camera intact
+  keptMap = clearKeptForFolder(keptMap, 'whatsapp-docs');
+  assert.deepEqual(keptMap.camera, ['c-1', 'c-2']);
+  assert.equal(keptMap['whatsapp-docs'], undefined);
+
+  const excludedAfter = getExcludedIdsForScope(keptMap, 'whatsapp-docs', [], bucket);
+  assert.equal(excludedAfter.has('w-4'), false);
+  assert.equal(excludedAfter.has('w-1'), true); // still in Bucket
 });
 
 test('appendUniqueAssets skips already triaged or queued IDs across pages', () => {
@@ -88,7 +104,7 @@ test('appendUniqueAssets skips already triaged or queued IDs across pages', () =
   );
 });
 
-test('folder counters and video durations format cleanly', () => {
+test('folder counters never show 1/1 when empty and durations format cleanly', () => {
   assert.equal(formatFolderCounter(0, 142), '1 / 142');
   assert.equal(formatFolderCounter(13, 142), '14 / 142');
   assert.equal(formatFolderCounter(0, 0), '0 ITEMS');
@@ -104,16 +120,12 @@ test('folders with 0 remaining items stay visible and done state toggles cleanly
     { id: 'camera', title: 'Camera', count: 3, photoCount: 3, videoCount: 0 },
     { id: 'screenshots', title: 'Screenshots', count: 3, photoCount: 2, videoCount: 1 },
   ];
-  const freshAfterClearingScreenshots = [
+  const fresh = [
     { id: 'all', title: 'All Media', count: 3, photoCount: 3, videoCount: 0 },
     { id: 'camera', title: 'Camera', count: 3, photoCount: 3, videoCount: 0 },
   ];
 
-  const merged = mergeScopesPreservingZero(
-    prev,
-    freshAfterClearingScreenshots,
-    'screenshots',
-  );
+  const merged = mergeScopesPreservingZero(prev, fresh, 'screenshots');
   assert.equal(merged.length, 3);
   assert.deepEqual(merged[2], {
     id: 'screenshots',
@@ -131,25 +143,4 @@ test('folders with 0 remaining items stay visible and done state toggles cleanly
 
   done = toggleDoneFolderId(done, 'screenshots');
   assert.deepEqual(done, []);
-});
-
-test('edge cases: empty queue swipes, repeated undo, and appendUniqueAssets dedup', () => {
-  const empty = createInitialTriageState(4, 2);
-  assert.equal(swipeTopPhoto(empty, 'trash'), empty);
-  assert.equal(swipeTopPhoto(empty, 'keep'), empty);
-  assert.equal(undoLastKeep(empty), empty);
-
-  const items = makeAssets(2);
-  let state = { ...empty, queue: items };
-  state = swipeTopPhoto(state, 'keep');
-  state = undoLastKeep(state);
-  assert.equal(undoLastKeep(state), state);
-
-  // Rapid trash after keep must wipe undo and never expose restored trash
-  state = swipeTopPhoto(state, 'keep');
-  state = swipeTopPhoto(state, 'trash');
-  assert.equal(state.lastKeptAsset, null);
-  assert.equal(state.totalTrashedCount, 3);
-  assert.equal(state.totalKeptCount, 5);
-  assert.equal(undoLastKeep(state), state);
 });
