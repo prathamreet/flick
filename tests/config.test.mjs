@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createRequire } from 'node:module';
@@ -12,6 +13,7 @@ test('app.json and app.config.js enforce photo+video access, minimal blocked per
   const appConfigFn = require(path.join(rootDir, 'app.config.js'));
 
   assert.equal(appJson.expo.android.package, 'com.flick.gallerycleaner');
+  assert.equal(appJson.expo.android.allowBackup, false);
   assert.equal(appJson.expo.android.predictiveBackGestureEnabled, true);
 
   for (const blocked of [
@@ -89,7 +91,29 @@ test('native trash module enforces MediaStore Trash security, parameterized SQL,
   assert.match(ktSrc, /startsWith\("content:\/\/media\/"\)/);
   assert.match(ktSrc, /launcherMutex\.withLock/);
   assert.match(ktSrc, /BUCKET_ID\}\s*=\s*\?/);
+  assert.match(ktSrc, /VOLUME_NAME/);
+  assert.match(ktSrc, /escapeLikePattern/);
+  assert.match(ktSrc, /MEDIA_VIEW_URI_REGEX/);
+  assert.match(ktSrc, /catch \(_: SecurityException\)/);
+  assert.match(ktSrc, /QUERY_ARG_LIMIT/);
   assert.match(ktSrc, /TrashContractInput\(val uriStrings: List<String>\)/);
+
+  assert.match(gallerySrc, /flick_bucket_v1_/);
+  assert.match(gallerySrc, /bucketChunkCount/);
+
+  const manifestXml = fs.readFileSync(
+    path.join(rootDir, 'android', 'app', 'src', 'main', 'AndroidManifest.xml'),
+    'utf8',
+  );
+  assert.match(manifestXml, /android:allowBackup="false"/);
+  const releaseManifestXml = fs.readFileSync(
+    path.join(rootDir, 'android', 'app', 'src', 'release', 'AndroidManifest.xml'),
+    'utf8',
+  );
+  assert.match(
+    releaseManifestXml,
+    /android:name="android\.permission\.SYSTEM_ALERT_WINDOW"\s+tools:node="remove"/,
+  );
 });
 
 test('.gitignore excludes signing keystores and generated native outputs', () => {
@@ -99,7 +123,7 @@ test('.gitignore excludes signing keystores and generated native outputs', () =>
   }
 });
 
-test('withReleaseSigning targets release buildType without altering debug signing', () => {
+test('withReleaseSigning targets release buildType without altering debug signing', async () => {
   const pluginSrc = fs.readFileSync(
     path.join(rootDir, 'plugins', 'withReleaseSigning.js'),
     'utf8',
@@ -128,9 +152,15 @@ test('withReleaseSigning targets release buildType without altering debug signin
     { type: 'property', key: 'expo.gif.enabled', value: 'true' },
     { type: 'property', key: 'expo.webp.enabled', value: 'true' },
   ];
+  const tmpAndroidRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'flick-signing-'));
+  const dangerousTasks = [];
   const withGradleProperties = (cfg, fn) => {
     const mod = { modResults: gradleProps };
     return { ...cfg, _props: fn(mod).modResults };
+  };
+  const withDangerousMod = (cfg, [, fn]) => {
+    dangerousTasks.push(() => fn({ modRequest: { platformProjectRoot: tmpAndroidRoot } }));
+    return cfg;
   };
   const withAppBuildGradle = (cfg, fn) => {
     const mod = { modResults: { contents: sampleGradle } };
@@ -138,27 +168,43 @@ test('withReleaseSigning targets release buildType without altering debug signin
   };
   assert.ok(pluginSrc.includes('withAppBuildGradle'));
 
-  const fn = new Function('require', 'module', 'exports', pluginSrc);
-  const mod = { exports: null };
-  fn(
-    (id) =>
-      id === 'expo/config-plugins'
-        ? { withAppBuildGradle, withGradleProperties }
-        : require(id),
-    mod,
-    {},
-  );
-  const res = mod.exports({});
-  assert.match(res._gradle, /debug\s*\{\s*signingConfig signingConfigs\.debug/);
-  assert.match(
-    res._gradle,
-    /release\s*\{\s*signingConfig System\.getenv\("RELEASE_STORE_FILE"\) \? signingConfigs\.release : signingConfigs\.debug/,
-  );
-  const propMap = Object.fromEntries(res._props.map((p) => [p.key, p.value]));
-  assert.equal(propMap['expo.gif.enabled'], 'false');
-  assert.equal(propMap['expo.webp.enabled'], 'false');
-  assert.equal(propMap['android.enableShrinkResourcesInReleaseBuilds'], 'true');
-  assert.equal(propMap['EX_DEV_CLIENT_NETWORK_INSPECTOR'], 'false');
+  try {
+    const fn = new Function('require', 'module', 'exports', pluginSrc);
+    const mod = { exports: null };
+    fn(
+      (id) =>
+        id === 'expo/config-plugins'
+          ? { withAppBuildGradle, withDangerousMod, withGradleProperties }
+          : require(id),
+      mod,
+      {},
+    );
+    const res = mod.exports({});
+    for (const task of dangerousTasks) {
+      await task();
+    }
+    const generatedReleaseManifest = fs.readFileSync(
+      path.join(tmpAndroidRoot, 'app', 'src', 'release', 'AndroidManifest.xml'),
+      'utf8',
+    );
+    assert.match(
+      generatedReleaseManifest,
+      /android\.permission\.SYSTEM_ALERT_WINDOW/,
+    );
+    assert.match(generatedReleaseManifest, /tools:node="remove"/);
+    assert.match(res._gradle, /debug\s*\{\s*signingConfig signingConfigs\.debug/);
+    assert.match(
+      res._gradle,
+      /release\s*\{\s*signingConfig System\.getenv\("RELEASE_STORE_FILE"\) \? signingConfigs\.release : signingConfigs\.debug/,
+    );
+    const propMap = Object.fromEntries(res._props.map((p) => [p.key, p.value]));
+    assert.equal(propMap['expo.gif.enabled'], 'false');
+    assert.equal(propMap['expo.webp.enabled'], 'false');
+    assert.equal(propMap['android.enableShrinkResourcesInReleaseBuilds'], 'true');
+    assert.equal(propMap['EX_DEV_CLIENT_NETWORK_INSPECTOR'], 'false');
+  } finally {
+    fs.rmSync(tmpAndroidRoot, { recursive: true, force: true });
+  }
 });
 
 test('app icon assets exist with crisp non-template dimensions and withBrandSplash configures darkroom splash', () => {
@@ -179,6 +225,37 @@ test('app icon assets exist with crisp non-template dimensions and withBrandSpla
   );
   assert.match(splashPlugin, /#141413/);
   assert.match(splashPlugin, /flick_splash_mark/);
+});
+
+test('App pagination, image caching, and settings copy regressions remain fixed', () => {
+  const appSrc = fs.readFileSync(path.join(rootDir, 'src', 'App.tsx'), 'utf8');
+  const settingsSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'components', 'SettingsSheet.tsx'),
+    'utf8',
+  );
+  const bucketSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'components', 'BucketSheet.tsx'),
+    'utf8',
+  );
+  const swipeSrc = fs.readFileSync(
+    path.join(rootDir, 'src', 'components', 'SwipeCard.tsx'),
+    'utf8',
+  );
+
+  // Pagination must use ref guard (isFetchingMoreRef) and never cancel itself via isFetchingMore dependency
+  assert.match(appSrc, /isFetchingMoreRef\.current/);
+  assert.match(appSrc, /shouldCancel:/);
+  // Broken expo-image GlideUrl prefetch on content:// URIs must stay removed
+  assert.equal(appSrc.includes('Image.prefetch'), false);
+  // Session kept items must flush on background and exit
+  assert.match(appSrc, /commitSessionKeptToFolder/);
+  // Settings copy must accurately describe Bucket behavior
+  assert.equal(settingsSrc.includes('One-Swipe Instant Trash'), false);
+  // BucketSheet must allow rescuing individual items
+  assert.match(bucketSrc, /onRescueItem/);
+  // SwipeCard must handle broken/corrupted image load errors and useLayoutEffect pan reset
+  assert.match(swipeSrc, /onError/);
+  assert.match(swipeSrc, /useLayoutEffect/);
 });
 
 test('source files avoid barrel icon imports and legacy batch size settings', () => {
