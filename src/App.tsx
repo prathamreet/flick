@@ -6,6 +6,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
+  BackHandler,
   Platform,
   Pressable,
   StyleSheet,
@@ -14,32 +15,40 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
-import { ScopeSheet } from './components/ScopeSheet';
+import { FolderBrowser } from './components/FolderBrowser';
+import { SettingsSheet } from './components/SettingsSheet';
 import { SwipeCard, SwipeCardHandle } from './components/SwipeCard';
 import {
+  canManageMedia,
   fetchUntriagedPage,
   getDemoAssets,
   getDemoScopes,
   loadProgress,
   loadScopes,
+  openManageMediaSettings,
+  openMediaExternally,
+  PageCursor,
+  pickDeviceFolder,
   requestGalleryPermission,
   saveArchivedKeptIds,
   saveSessionMeta,
   trashAsset,
 } from './galleryService';
+import { isFlickTrashAvailable } from '../modules/flick-trash';
 import { getPalette, RADII, SPACING, ThemePreference, TOUCH_MIN } from './theme';
 import {
   appendUniqueAssets,
   createInitialTriageState,
-  formatFrameCounter,
-  formatFrameTag,
-  getEffectiveBatchSize,
+  formatFolderCounter,
+  MediaFilter,
+  PhotoAsset,
+  restoreCancelledTrash,
   ScopeOption,
   SortOrder,
   swipeTopPhoto,
   TriageAction,
   TriageState,
-  undoLastSwipe,
+  undoLastKeep,
 } from './triageEngine';
 
 function FlickMain() {
@@ -50,31 +59,48 @@ function FlickMain() {
   const [permissionState, setPermissionState] = useState<
     'loading' | 'granted' | 'denied' | 'demo'
   >('loading');
+  const [viewMode, setViewMode] = useState<'folders' | 'deck'>('folders');
   const [scopes, setScopes] = useState<ScopeOption[]>([]);
+  const [customFolders, setCustomFolders] = useState<ScopeOption[]>([]);
   const [selectedScopeId, setSelectedScopeId] = useState('all');
   const [sortOrder, setSortOrder] = useState<SortOrder>('newest');
+  const [mediaFilter, setMediaFilter] = useState<MediaFilter>('all');
   const [triage, setTriage] = useState<TriageState>(() =>
     createInitialTriageState(),
   );
   const [archivedKeptCount, setArchivedKeptCount] = useState(0);
   const [hasMoreAssets, setHasMoreAssets] = useState(false);
-  const [endCursor, setEndCursor] = useState<string | undefined>(undefined);
+  const [pageCursor, setPageCursor] = useState<PageCursor | undefined>(undefined);
+  const [folderTotalCount, setFolderTotalCount] = useState(0);
   const [isFetchingMore, setIsFetchingMore] = useState(false);
-  const [scopeSheetOpen, setScopeSheetOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [manageMediaAllowed, setManageMediaAllowed] = useState(() =>
+    canManageMedia(),
+  );
   const [toastText, setToastText] = useState<string | null>(null);
 
   const cardRef = useRef<SwipeCardHandle>(null);
   const archivedKeptSetRef = useRef<Set<string>>(new Set());
+  const topAssetRef = useRef<PhotoAsset | undefined>(undefined);
+  topAssetRef.current = triage.queue[0];
 
   const persistMetaNow = useCallback(
     (snapshot: {
       sessionKeptIds: string[];
       totalKeptCount: number;
       totalTrashedCount: number;
-      batchSize: number;
       sortOrder: SortOrder;
+      mediaFilter: MediaFilter;
       themePreference: ThemePreference;
     }) => saveSessionMeta(snapshot),
+    [],
+  );
+
+  const refreshScopes = useCallback(
+    async (filter: MediaFilter, demoMode: boolean) => {
+      const list = demoMode ? getDemoScopes(filter) : await loadScopes(filter);
+      setScopes(list);
+    },
     [],
   );
 
@@ -82,8 +108,10 @@ function FlickMain() {
     async (params: {
       scopeId: string;
       order: SortOrder;
+      filter: MediaFilter;
       demoMode: boolean;
       extraSkipIds?: string[];
+      fallbackCount?: number;
     }) => {
       let skip: ReadonlySet<string> = archivedKeptSetRef.current;
       if (params.extraSkipIds && params.extraSkipIds.length > 0) {
@@ -93,11 +121,25 @@ function FlickMain() {
         }
         skip = merged;
       }
+
       if (params.demoMode) {
-        const demoAssets = getDemoAssets(params.scopeId, params.order, skip);
-        setTriage((prev) => ({ ...prev, queue: demoAssets }));
+        const demoAssets = getDemoAssets(
+          params.scopeId,
+          params.order,
+          params.filter,
+          skip,
+        );
+        setTriage((prev) => ({
+          ...prev,
+          queue: demoAssets,
+          lastKeptAsset: null,
+          folderReviewedCount: 0,
+          folderTrashedCount: 0,
+          folderKeptCount: 0,
+        }));
+        setFolderTotalCount(demoAssets.length);
         setHasMoreAssets(false);
-        setEndCursor(undefined);
+        setPageCursor(undefined);
         return;
       }
 
@@ -106,12 +148,21 @@ function FlickMain() {
         const page = await fetchUntriagedPage({
           scopeId: params.scopeId,
           sortOrder: params.order,
+          mediaFilter: params.filter,
           skipIds: skip,
-          targetCount: 8,
+          targetCount: 16,
         });
-        setTriage((prev) => ({ ...prev, queue: page.assets }));
+        setTriage((prev) => ({
+          ...prev,
+          queue: page.assets,
+          lastKeptAsset: null,
+          folderReviewedCount: 0,
+          folderTrashedCount: 0,
+          folderKeptCount: 0,
+        }));
+        setFolderTotalCount(page.totalCount || params.fallbackCount || page.assets.length);
         setHasMoreAssets(page.hasNextPage);
-        setEndCursor(page.endCursor);
+        setPageCursor(page.cursor);
       } finally {
         setIsFetchingMore(false);
       }
@@ -125,25 +176,21 @@ function FlickMain() {
       archivedKeptSetRef.current = new Set(progress.archivedKeptIds);
       setArchivedKeptCount(archivedKeptSetRef.current.size);
       setSortOrder(progress.sortOrder);
+      setMediaFilter(progress.mediaFilter);
       setThemePreference(progress.themePreference);
+      setManageMediaAllowed(canManageMedia());
       setTriage({
         ...createInitialTriageState(
           progress.totalKeptCount,
           progress.totalTrashedCount,
-          progress.batchSize,
         ),
         sessionKeptIds: progress.sessionKeptIds,
       });
 
       if (forceDemo || Platform.OS === 'web') {
-        setScopes(getDemoScopes());
+        setScopes(getDemoScopes(progress.mediaFilter));
         setPermissionState('demo');
-        await loadQueueForScope({
-          scopeId: 'all',
-          order: progress.sortOrder,
-          demoMode: true,
-          extraSkipIds: progress.sessionKeptIds,
-        });
+        setViewMode('folders');
         return;
       }
 
@@ -154,16 +201,11 @@ function FlickMain() {
       }
 
       setPermissionState('granted');
-      const scopeRes = await loadScopes();
-      setScopes(scopeRes.scopes);
-      await loadQueueForScope({
-        scopeId: 'all',
-        order: progress.sortOrder,
-        demoMode: false,
-        extraSkipIds: progress.sessionKeptIds,
-      });
+      const scopeList = await loadScopes(progress.mediaFilter);
+      setScopes(scopeList);
+      setViewMode('folders');
     },
-    [loadQueueForScope],
+    [],
   );
 
   useEffect(() => {
@@ -174,20 +216,19 @@ function FlickMain() {
     sessionKeptIds: triage.sessionKeptIds,
     totalKeptCount: triage.totalKeptCount,
     totalTrashedCount: triage.totalTrashedCount,
-    batchSize: triage.batchSize,
     sortOrder,
+    mediaFilter,
     themePreference,
   });
   latestSnapshotRef.current = {
     sessionKeptIds: triage.sessionKeptIds,
     totalKeptCount: triage.totalKeptCount,
     totalTrashedCount: triage.totalTrashedCount,
-    batchSize: triage.batchSize,
     sortOrder,
+    mediaFilter,
     themePreference,
   };
 
-  // Debounced metadata persistence
   useEffect(() => {
     if (permissionState === 'loading') return;
     const timer = setTimeout(() => {
@@ -195,11 +236,11 @@ function FlickMain() {
     }, 800);
     return () => clearTimeout(timer);
   }, [
+    mediaFilter,
     permissionState,
     persistMetaNow,
     sortOrder,
     themePreference,
-    triage.batchSize,
     triage.sessionKeptIds,
     triage.totalTrashedCount,
     triage.totalKeptCount,
@@ -207,19 +248,41 @@ function FlickMain() {
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (
-        permissionState !== 'loading' &&
-        (nextState === 'background' || nextState === 'inactive')
-      ) {
-        void persistMetaNow(latestSnapshotRef.current);
+      if (permissionState !== 'loading') {
+        if (nextState === 'background' || nextState === 'inactive') {
+          void persistMetaNow(latestSnapshotRef.current);
+        } else if (nextState === 'active') {
+          setManageMediaAllowed(canManageMedia());
+        }
       }
     });
     return () => sub.remove();
   }, [permissionState, persistMetaNow]);
 
-  // Prefetch next MediaStore page when queue runs low
+  // Android hardware back in deck returns to Folder Browser instead of exiting
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (settingsOpen) {
+        setSettingsOpen(false);
+        return true;
+      }
+      if (viewMode === 'deck') {
+        setViewMode('folders');
+        if (permissionState === 'granted') {
+          void refreshScopes(mediaFilter, false);
+        }
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [mediaFilter, permissionState, refreshScopes, settingsOpen, viewMode]);
+
+  // Prefetch next MediaStore page cleanly via keyset cursor when queue runs low
   useEffect(() => {
     if (
+      viewMode !== 'deck' ||
       permissionState !== 'granted' ||
       !hasMoreAssets ||
       isFetchingMore ||
@@ -239,7 +302,8 @@ function FlickMain() {
     void fetchUntriagedPage({
       scopeId: selectedScopeId,
       sortOrder,
-      after: endCursor,
+      mediaFilter,
+      cursor: pageCursor,
       targetCount: 60,
       skipIds: excluded,
     }).then((page) => {
@@ -249,7 +313,7 @@ function FlickMain() {
         queue: appendUniqueAssets(prev.queue, page.assets, excluded),
       }));
       setHasMoreAssets(page.hasNextPage);
-      setEndCursor(page.endCursor);
+      setPageCursor(page.cursor);
       setIsFetchingMore(false);
     });
 
@@ -257,28 +321,32 @@ function FlickMain() {
       cancelled = true;
     };
   }, [
-    endCursor,
     hasMoreAssets,
     isFetchingMore,
+    mediaFilter,
+    pageCursor,
     permissionState,
     selectedScopeId,
     sortOrder,
     triage.queue.length,
     triage.sessionKeptIds,
+    viewMode,
   ]);
 
-  // Disk-prefetch next 3 photos
+  // Pre-warm disk cache only for upcoming photos (skip heavy video files)
   useEffect(() => {
-    if (Platform.OS === 'web') return;
+    if (Platform.OS === 'web' || viewMode !== 'deck') return;
     const uris: string[] = [];
     for (let i = 1; i <= 3; i++) {
-      const uri = triage.queue[i]?.uri;
-      if (typeof uri === 'string') uris.push(uri);
+      const item = triage.queue[i];
+      if (item && item.mediaType !== 'video' && typeof item.uri === 'string') {
+        uris.push(item.uri);
+      }
     }
     if (uris.length > 0) {
       void Image.prefetch(uris, 'disk');
     }
-  }, [triage.queue]);
+  }, [triage.queue, viewMode]);
 
   useEffect(() => {
     if (!toastText) return;
@@ -295,8 +363,70 @@ function FlickMain() {
     void saveArchivedKeptIds(Array.from(archivedKeptSetRef.current));
   }, []);
 
+  const handleOpenFolder = useCallback(
+    async (scope: ScopeOption) => {
+      mergeArchivedKept(triage.sessionKeptIds);
+      setSelectedScopeId(scope.id);
+      setTriage((prev) => ({
+        ...prev,
+        sessionKeptIds: [],
+        lastKeptAsset: null,
+      }));
+      setViewMode('deck');
+      await loadQueueForScope({
+        scopeId: scope.id,
+        order: sortOrder,
+        filter: mediaFilter,
+        demoMode: permissionState === 'demo',
+        fallbackCount: scope.count,
+      });
+    },
+    [
+      loadQueueForScope,
+      mediaFilter,
+      mergeArchivedKept,
+      permissionState,
+      sortOrder,
+      triage.sessionKeptIds,
+    ],
+  );
+
+  const handleBrowseSystemFolder = useCallback(async () => {
+    try {
+      const picked = await pickDeviceFolder(mediaFilter);
+      if (!picked) return;
+      setCustomFolders((prev) => {
+        const rest = prev.filter((f) => f.id !== picked.id);
+        return [picked, ...rest];
+      });
+      await handleOpenFolder(picked);
+    } catch {
+      setToastText('Could not open that folder');
+    }
+  }, [handleOpenFolder, mediaFilter]);
+
+  const handleBackToFolders = useCallback(() => {
+    mergeArchivedKept(triage.sessionKeptIds);
+    setTriage((prev) => ({
+      ...prev,
+      sessionKeptIds: [],
+      lastKeptAsset: null,
+    }));
+    setViewMode('folders');
+    void refreshScopes(mediaFilter, permissionState === 'demo');
+  }, [
+    mediaFilter,
+    mergeArchivedKept,
+    permissionState,
+    refreshScopes,
+    triage.sessionKeptIds,
+  ]);
+
   const handleSwipeComplete = useCallback(
     (action: TriageAction) => {
+      const swipedAsset = topAssetRef.current;
+      if (!swipedAsset) return;
+
       if (Platform.OS !== 'web') {
         void Haptics.impactAsync(
           action === 'trash'
@@ -305,114 +435,114 @@ function FlickMain() {
         );
       }
 
-      setTriage((prev) => {
-        const topAsset = prev.queue[0];
-        if (!topAsset) return prev;
+      setTriage((prev) => swipeTopPhoto(prev, action));
 
-        if (action === 'trash') {
-          // Fire-and-forget: trash immediately, show snackbar
-          void trashAsset(topAsset.id, permissionState === 'demo').then((ok) => {
-            if (!ok) {
-              setToastText('Trash cancelled — photo restored');
-              setTriage((s) => ({
-                ...s,
-                queue: [topAsset, ...s.queue],
-                history: s.history.slice(0, -1),
-                batchReviewedCount: Math.max(0, s.batchReviewedCount - 1),
-                totalTrashedCount: Math.max(0, s.totalTrashedCount - 1),
-              }));
+      if (action === 'trash') {
+        void trashAsset(swipedAsset.id, permissionState === 'demo')
+          .then((res) => {
+            if (res === 'trashed') {
+              setToastText('Moved to Recycle Bin');
+            } else if (res === 'cancelled') {
+              setToastText('Cancelled — nothing moved to Recycle Bin');
+              setTriage((curr) => restoreCancelledTrash(curr, swipedAsset));
+            } else if (res === 'unsupported') {
+              setToastText('Recycle Bin requires Android 11 or newer');
+              setTriage((curr) => restoreCancelledTrash(curr, swipedAsset));
             } else {
-              setToastText('Moved to Trash');
-              if (permissionState === 'granted') {
-                void loadScopes().then((res) => setScopes(res.scopes));
-              }
+              setToastText('Item already removed from device');
             }
+          })
+          .catch(() => {
+            setToastText('Could not move item to Recycle Bin');
+            setTriage((curr) => restoreCancelledTrash(curr, swipedAsset));
           });
-        }
-
-        return swipeTopPhoto(prev, action);
-      });
+      }
     },
     [permissionState],
   );
 
-  const handleUndo = useCallback(() => {
-    setTriage((prev) => {
-      const last = prev.history[prev.history.length - 1];
-      if (!last) return prev;
-      // For trash undo: photo comes back to queue (already trashed on device,
-      // but we show it again so user can re-decide or accept it's gone)
-      if (last.action === 'trash') {
-        setToastText('Note: photo may still be in device Trash');
-      }
-      return undoLastSwipe(prev);
-    });
+  // Only Keep can be undone; Trash has zero undo command anywhere in Flick.
+  const handleUndoKeep = useCallback(() => {
+    setTriage((prev) => undoLastKeep(prev));
   }, []);
 
   useEffect(() => {
-    if (Platform.OS !== 'web' || scopeSheetOpen) return;
+    if (Platform.OS !== 'web' || viewMode !== 'deck' || settingsOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'ArrowLeft') cardRef.current?.triggerSwipe('trash');
       if (e.key === 'ArrowRight') cardRef.current?.triggerSwipe('keep');
-      if (e.key.toLowerCase() === 'z' || e.key === 'Backspace') handleUndo();
+      if (e.key.toLowerCase() === 'z' || e.key === 'Backspace') {
+        handleUndoKeep();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, scopeSheetOpen]);
-
-  const handleScopeChange = async (nextScopeId: string) => {
-    mergeArchivedKept(triage.sessionKeptIds);
-    setSelectedScopeId(nextScopeId);
-    setTriage((prev) => ({
-      ...prev,
-      batchReviewedCount: 0,
-      sessionKeptIds: [],
-      history: [],
-    }));
-    await loadQueueForScope({
-      scopeId: nextScopeId,
-      order: sortOrder,
-      demoMode: permissionState === 'demo',
-    });
-  };
+  }, [handleUndoKeep, settingsOpen, viewMode]);
 
   const handleSortChange = async (nextOrder: SortOrder) => {
     mergeArchivedKept(triage.sessionKeptIds);
     setSortOrder(nextOrder);
     setTriage((prev) => ({
       ...prev,
-      batchReviewedCount: 0,
       sessionKeptIds: [],
-      history: [],
+      lastKeptAsset: null,
     }));
-    await loadQueueForScope({
-      scopeId: selectedScopeId,
-      order: nextOrder,
-      demoMode: permissionState === 'demo',
-    });
+    if (viewMode === 'deck') {
+      await loadQueueForScope({
+        scopeId: selectedScopeId,
+        order: nextOrder,
+        filter: mediaFilter,
+        demoMode: permissionState === 'demo',
+      });
+    }
+  };
+
+  const handleMediaFilterChange = async (nextFilter: MediaFilter) => {
+    mergeArchivedKept(triage.sessionKeptIds);
+    setMediaFilter(nextFilter);
+    setTriage((prev) => ({
+      ...prev,
+      sessionKeptIds: [],
+      lastKeptAsset: null,
+    }));
+    await refreshScopes(nextFilter, permissionState === 'demo');
+    if (viewMode === 'deck') {
+      await loadQueueForScope({
+        scopeId: selectedScopeId,
+        order: sortOrder,
+        filter: nextFilter,
+        demoMode: permissionState === 'demo',
+      });
+    }
   };
 
   const handleResetKept = async () => {
-    setScopeSheetOpen(false);
+    setSettingsOpen(false);
     archivedKeptSetRef.current.clear();
     setArchivedKeptCount(0);
     void saveArchivedKeptIds([]);
     setTriage((prev) => ({
       ...prev,
-      batchNumber: 1,
-      batchReviewedCount: 0,
       sessionKeptIds: [],
-      history: [],
+      lastKeptAsset: null,
     }));
-    await loadQueueForScope({
-      scopeId: selectedScopeId,
-      order: sortOrder,
-      demoMode: permissionState === 'demo',
-    });
-    setToastText('Previously kept photos restored to queue');
+    if (viewMode === 'deck') {
+      await loadQueueForScope({
+        scopeId: selectedScopeId,
+        order: sortOrder,
+        filter: mediaFilter,
+        demoMode: permissionState === 'demo',
+      });
+    }
+    setToastText('Previously kept items restored to folders');
   };
 
-  const handlePressToss = useCallback(() => {
+  const handlePlayVideo = useCallback((asset: PhotoAsset) => {
+    if (typeof asset.uri !== 'string') return;
+    void openMediaExternally(asset.uri, asset.mediaType ?? 'video');
+  }, []);
+
+  const handlePressTrash = useCallback(() => {
     cardRef.current?.triggerSwipe('trash');
   }, []);
 
@@ -420,18 +550,26 @@ function FlickMain() {
     cardRef.current?.triggerSwipe('keep');
   }, []);
 
-  const handleOpenScope = useCallback(() => setScopeSheetOpen(true), []);
+  const allScopes =
+    customFolders.length === 0
+      ? scopes
+      : [
+          ...scopes.slice(0, 1),
+          ...customFolders,
+          ...scopes.slice(1).filter((s) => !customFolders.some((c) => c.id === s.id)),
+        ];
 
-  const activeScope = scopes.find((s) => s.id === selectedScopeId) ?? {
-    id: 'all',
-    title: 'All Photos',
-    count: triage.queue.length,
+  const activeScope = allScopes.find((s) => s.id === selectedScopeId) ?? {
+    id: selectedScopeId,
+    title: 'Selected Folder',
+    count: folderTotalCount,
   };
-  const effectiveBatchSize = getEffectiveBatchSize(triage, hasMoreAssets);
-  const progressRatio = Math.min(
+
+  const progressDenom = Math.max(
     1,
-    triage.batchReviewedCount / Math.max(1, effectiveBatchSize),
+    Math.max(folderTotalCount, triage.folderReviewedCount + triage.queue.length),
   );
+  const progressRatio = Math.min(1, triage.folderReviewedCount / progressDenom);
   const topAsset = triage.queue[0];
   const nextAsset = triage.queue[1];
 
@@ -447,7 +585,7 @@ function FlickMain() {
           <View style={styles.centerState}>
             <ActivityIndicator size="large" color={palette.ink} />
             <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
-              Loading contact sheet...
+              Scanning device folders...
             </Text>
           </View>
         ) : permissionState === 'denied' ? (
@@ -461,15 +599,13 @@ function FlickMain() {
                 },
               ]}
             >
-              <Ionicons name="images-outline" size={32} color={palette.ink} />
+              <Ionicons name="folder-open-outline" size={32} color={palette.ink} />
             </View>
             <Text style={[styles.stateTitle, { color: palette.ink }]}>
-              Open Your Photo Roll
+              Open Your Folders
             </Text>
             <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
-              Flick reads your local gallery directly on your phone. Nothing is
-              uploaded. Left swipe sends a photo to Android Trash — you can
-              recover it from your device gallery within 30 days.
+              Flick reads photos & videos directly on your phone. Left swipe sends items immediately to Android Recycle Bin — restore or empty them there anytime.
             </Text>
             <Pressable
               onPress={() => void bootstrap(false)}
@@ -490,60 +626,69 @@ function FlickMain() {
               ]}
             >
               <Text style={[styles.ghostPillText, { color: palette.ink }]}>
-                Try Sample Roll
+                Try Sample Folders
               </Text>
             </Pressable>
           </View>
+        ) : viewMode === 'folders' ? (
+          <FolderBrowser
+            palette={palette}
+            isDemoMode={permissionState === 'demo'}
+            canBrowseSystemFolder={
+              permissionState === 'granted' && isFlickTrashAvailable
+            }
+            scopes={allScopes}
+            selectedScopeId={selectedScopeId}
+            onSelectFolder={(scope) => void handleOpenFolder(scope)}
+            onBrowseSystemFolder={() => void handleBrowseSystemFolder()}
+            onOpenSettings={() => setSettingsOpen(true)}
+          />
         ) : (
           <View style={styles.deckShell}>
             <View style={styles.topBar}>
-              <View style={styles.brandGroup}>
-                <Text style={[styles.brand, { color: palette.ink }]}>Flick</Text>
-                {permissionState === 'demo' ? (
-                  <View
-                    style={[
-                      styles.demoTag,
-                      {
-                        backgroundColor: palette.surfaceTonal,
-                        borderColor: palette.outline,
-                      },
-                    ]}
-                  >
-                    <Text style={[styles.demoTagText, { color: palette.inkMuted }]}>
-                      SAMPLE
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
-
               <Pressable
-                onPress={handleOpenScope}
+                onPress={handleBackToFolders}
                 style={[
-                  styles.scopeChip,
+                  styles.backChip,
                   {
                     backgroundColor: palette.surfaceTonal,
                     borderColor: palette.outline,
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel="Change album scope or sort order"
+                accessibilityLabel="Back to folder list"
               >
+                <Ionicons name="chevron-back" size={18} color={palette.ink} />
                 <Text
                   numberOfLines={1}
-                  style={[styles.scopeChipText, { color: palette.ink }]}
+                  style={[styles.backChipText, { color: palette.ink }]}
                 >
-                  {activeScope.title} · {activeScope.count.toLocaleString()}
+                  {activeScope.title}
                 </Text>
-                <Ionicons name="chevron-down" size={16} color={palette.inkMuted} />
+              </Pressable>
+
+              <Pressable
+                onPress={() => setSettingsOpen(true)}
+                style={[
+                  styles.iconBtn,
+                  {
+                    backgroundColor: palette.surfaceTonal,
+                    borderColor: palette.outline,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Open settings"
+              >
+                <Ionicons name="settings-outline" size={20} color={palette.ink} />
               </Pressable>
             </View>
 
             <View style={styles.rollStrip}>
               <Text style={[styles.rollLabel, { color: palette.inkMuted }]}>
-                {formatFrameCounter(triage.batchReviewedCount, effectiveBatchSize)}
+                {formatFolderCounter(triage.folderReviewedCount, progressDenom)}
               </Text>
               <Text style={[styles.rollLabel, { color: palette.inkMuted }]}>
-                ROLL {String(triage.batchNumber).padStart(2, '0')}
+                {triage.folderTrashedCount} TRASHED · {triage.folderKeptCount} KEPT
               </Text>
             </View>
 
@@ -570,15 +715,19 @@ function FlickMain() {
                   ref={cardRef}
                   asset={topAsset}
                   nextAsset={nextAsset}
-                  frameTag={formatFrameTag(triage.batchReviewedCount)}
                   palette={palette}
                   onSwipe={handleSwipeComplete}
+                  onPlayVideo={
+                    Platform.OS === 'android' && isFlickTrashAvailable
+                      ? handlePlayVideo
+                      : undefined
+                  }
                 />
               ) : isFetchingMore ? (
                 <View style={styles.centerState}>
                   <ActivityIndicator size="large" color={palette.ink} />
                   <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
-                    Loading next roll...
+                    Loading folder media...
                   </Text>
                 </View>
               ) : (
@@ -591,22 +740,37 @@ function FlickMain() {
                     },
                   ]}
                 >
-                  <Ionicons name="film-outline" size={38} color={palette.onKeep} />
+                  <Ionicons
+                    name={
+                      folderTotalCount === 0 && triage.folderReviewedCount === 0
+                        ? 'folder-open-outline'
+                        : 'checkmark-done'
+                    }
+                    size={38}
+                    color={
+                      folderTotalCount === 0 && triage.folderReviewedCount === 0
+                        ? palette.inkMuted
+                        : palette.onKeep
+                    }
+                  />
                   <Text style={[styles.stateTitle, { color: palette.ink }]}>
-                    Roll Complete
+                    {folderTotalCount === 0 && triage.folderReviewedCount === 0
+                      ? 'No Gallery Media Here'
+                      : 'Folder Cleared'}
                   </Text>
                   <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
-                    Kept {triage.totalKeptCount.toLocaleString()} · Trashed{' '}
-                    {triage.totalTrashedCount.toLocaleString()} across this device.
+                    {folderTotalCount === 0 && triage.folderReviewedCount === 0
+                      ? 'Only Android-indexed photos & videos can be sent to Recycle Bin. Try another folder or check Media Type in Settings.'
+                      : `Kept ${triage.totalKeptCount.toLocaleString()} · Sent ${triage.totalTrashedCount.toLocaleString()} to Recycle Bin across this device.`}
                   </Text>
                   <Pressable
-                    onPress={() => setScopeSheetOpen(true)}
+                    onPress={handleBackToFolders}
                     style={[styles.actionPill, { backgroundColor: palette.accent }]}
                   >
                     <Text
                       style={[styles.actionPillText, { color: palette.onAccent }]}
                     >
-                      Switch Album or Reset
+                      Choose Another Folder
                     </Text>
                   </Pressable>
                 </View>
@@ -616,7 +780,7 @@ function FlickMain() {
             <View style={styles.dock}>
               <Pressable
                 disabled={!topAsset}
-                onPress={handlePressToss}
+                onPress={handlePressTrash}
                 style={[
                   styles.dockActionBtn,
                   {
@@ -626,7 +790,7 @@ function FlickMain() {
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel="Send photo to Trash"
+                accessibilityLabel="Send item to Recycle Bin"
               >
                 <Ionicons name="trash-outline" size={20} color={palette.onToss} />
                 <Text style={[styles.dockActionText, { color: palette.onToss }]}>
@@ -634,22 +798,22 @@ function FlickMain() {
                 </Text>
               </Pressable>
 
-              <Pressable
-                disabled={triage.history.length === 0}
-                onPress={handleUndo}
-                style={[
-                  styles.undoBtn,
-                  {
-                    backgroundColor: palette.surfaceTonal,
-                    borderColor: palette.outline,
-                    opacity: triage.history.length > 0 ? 1 : 0.38,
-                  },
-                ]}
-                accessibilityRole="button"
-                accessibilityLabel="Undo last swipe"
-              >
-                <Ionicons name="arrow-undo" size={20} color={palette.ink} />
-              </Pressable>
+              {triage.lastKeptAsset ? (
+                <Pressable
+                  onPress={handleUndoKeep}
+                  style={[
+                    styles.undoKeepBtn,
+                    {
+                      backgroundColor: palette.surfaceTonal,
+                      borderColor: palette.outline,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Undo last keep"
+                >
+                  <Ionicons name="arrow-undo" size={18} color={palette.ink} />
+                </Pressable>
+              ) : null}
 
               <Pressable
                 disabled={!topAsset}
@@ -663,7 +827,7 @@ function FlickMain() {
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel="Keep photo"
+                accessibilityLabel="Keep item"
               >
                 <Ionicons name="checkmark" size={20} color={palette.onKeep} />
                 <Text style={[styles.dockActionText, { color: palette.onKeep }]}>
@@ -671,44 +835,44 @@ function FlickMain() {
                 </Text>
               </Pressable>
             </View>
-
-            {toastText ? (
-              <View
-                pointerEvents="none"
-                style={[
-                  styles.snackbar,
-                  {
-                    backgroundColor: palette.surfaceElevated,
-                    borderColor: palette.outline,
-                  },
-                ]}
-              >
-                <Text style={[styles.snackbarText, { color: palette.ink }]}>
-                  {toastText}
-                </Text>
-              </View>
-            ) : null}
-
-            <ScopeSheet
-              visible={scopeSheetOpen}
-              palette={palette}
-              scopes={scopes}
-              selectedScopeId={selectedScopeId}
-              sortOrder={sortOrder}
-              batchSize={triage.batchSize}
-              themePreference={themePreference}
-              keptCount={archivedKeptCount + triage.sessionKeptIds.length}
-              onSelectScope={(id) => void handleScopeChange(id)}
-              onSelectSort={(order) => void handleSortChange(order)}
-              onSelectBatchSize={(size) =>
-                setTriage((prev) => ({ ...prev, batchSize: size }))
-              }
-              onSelectTheme={(pref) => setThemePreference(pref)}
-              onResetKeptHistory={() => void handleResetKept()}
-              onClose={() => setScopeSheetOpen(false)}
-            />
           </View>
         )}
+
+        {toastText ? (
+          <View
+            pointerEvents="none"
+            style={[
+              styles.snackbar,
+              {
+                backgroundColor: palette.surfaceElevated,
+                borderColor: palette.outline,
+              },
+            ]}
+          >
+            <Text style={[styles.snackbarText, { color: palette.ink }]}>
+              {toastText}
+            </Text>
+          </View>
+        ) : null}
+
+        <SettingsSheet
+          visible={settingsOpen}
+          palette={palette}
+          sortOrder={sortOrder}
+          mediaFilter={mediaFilter}
+          themePreference={themePreference}
+          keptCount={archivedKeptCount + triage.sessionKeptIds.length}
+          canManageMediaSilently={manageMediaAllowed}
+          supportsManageMedia={
+            Platform.OS === 'android' && isFlickTrashAvailable
+          }
+          onSelectSort={(order) => void handleSortChange(order)}
+          onSelectMediaFilter={(filter) => void handleMediaFilterChange(filter)}
+          onSelectTheme={(pref) => setThemePreference(pref)}
+          onOpenManageMediaSettings={() => void openManageMediaSettings()}
+          onResetKeptHistory={() => void handleResetKept()}
+          onClose={() => setSettingsOpen(false)}
+        />
       </SafeAreaView>
     </View>
   );
@@ -746,41 +910,28 @@ const styles = StyleSheet.create({
     gap: SPACING.sm,
     minHeight: TOUCH_MIN,
   },
-  brandGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: SPACING.sm,
-  },
-  brand: {
-    fontSize: 24,
-    fontWeight: '700',
-    letterSpacing: -0.4,
-  },
-  demoTag: {
-    borderWidth: 1,
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  demoTagText: {
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 0.8,
-  },
-  scopeChip: {
+  backChip: {
     minHeight: TOUCH_MIN,
-    maxWidth: '64%',
+    maxWidth: '78%',
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingHorizontal: SPACING.md,
+    paddingLeft: SPACING.sm,
+    paddingRight: SPACING.md,
     borderRadius: RADII.pill,
     borderWidth: 1,
   },
-  scopeChipText: {
-    fontSize: 13,
+  backChipText: {
+    fontSize: 14,
     fontWeight: '600',
-    fontVariant: ['tabular-nums'],
+  },
+  iconBtn: {
+    width: TOUCH_MIN,
+    height: TOUCH_MIN,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   rollStrip: {
     flexDirection: 'row',
@@ -790,7 +941,7 @@ const styles = StyleSheet.create({
   rollLabel: {
     fontSize: 11,
     fontWeight: '700',
-    letterSpacing: 1.1,
+    letterSpacing: 0.9,
     fontVariant: ['tabular-nums'],
   },
   progressTrack: {
@@ -825,8 +976,8 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
   },
-  undoBtn: {
-    width: 56,
+  undoKeepBtn: {
+    width: 52,
     height: 56,
     borderRadius: RADII.pill,
     borderWidth: 1,
@@ -894,7 +1045,7 @@ const styles = StyleSheet.create({
   },
   snackbar: {
     position: 'absolute',
-    bottom: 78,
+    bottom: 84,
     alignSelf: 'center',
     paddingHorizontal: SPACING.lg,
     paddingVertical: 10,
