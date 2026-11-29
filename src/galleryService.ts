@@ -31,6 +31,7 @@ export type PageCursor =
 
 export interface SessionMeta {
   sessionKeptIds: string[];
+  doneFolderIds: string[];
   totalKeptCount: number;
   totalTrashedCount: number;
   sortOrder: SortOrder;
@@ -44,6 +45,7 @@ export interface PersistedProgress extends SessionMeta {
 
 const DEFAULT_META: SessionMeta = {
   sessionKeptIds: [],
+  doneFolderIds: [],
   totalKeptCount: 0,
   totalTrashedCount: 0,
   sortOrder: 'newest',
@@ -76,6 +78,9 @@ export async function loadProgress(): Promise<PersistedProgress> {
         sessionKeptIds: Array.isArray(parsedMeta.sessionKeptIds)
           ? parsedMeta.sessionKeptIds
           : [],
+        doneFolderIds: Array.isArray(parsedMeta.doneFolderIds)
+          ? parsedMeta.doneFolderIds
+          : [],
         totalKeptCount:
           typeof parsedMeta.totalKeptCount === 'number'
             ? parsedMeta.totalKeptCount
@@ -101,6 +106,7 @@ export async function loadProgress(): Promise<PersistedProgress> {
     return {
       archivedKeptIds: Array.isArray(legacy.keptIds) ? legacy.keptIds : [],
       sessionKeptIds: [],
+      doneFolderIds: [],
       totalKeptCount:
         typeof legacy.totalKeptCount === 'number' ? legacy.totalKeptCount : 0,
       totalTrashedCount:
@@ -134,17 +140,55 @@ export async function saveArchivedKeptIds(archivedIds: string[]): Promise<void> 
   }
 }
 
-export async function requestGalleryPermission(): Promise<'granted' | 'denied' | 'web'> {
+export async function requestGalleryPermission(): Promise<
+  'granted' | 'denied' | 'blocked' | 'web'
+> {
   if (Platform.OS === 'web') return 'web';
   const existing = await MediaLibrary.getPermissionsAsync(false, ['photo', 'video']);
   if (existing.granted) return 'granted';
+  if (!existing.canAskAgain) return 'blocked';
   const asked = await MediaLibrary.requestPermissionsAsync(false, ['photo', 'video']);
-  return asked.granted ? 'granted' : 'denied';
+  if (asked.granted) return 'granted';
+  return asked.canAskAgain ? 'denied' : 'blocked';
 }
 
-export async function loadScopes(mediaFilter: MediaFilter): Promise<ScopeOption[]> {
+export async function refreshCustomFolderCounts(
+  folders: ScopeOption[],
+  mediaFilter: MediaFilter,
+): Promise<ScopeOption[]> {
+  if (Platform.OS !== 'android' || !isFlickTrashAvailable || folders.length === 0) {
+    return folders;
+  }
+  return Promise.all(
+    folders.map(async (folder) => {
+      try {
+        const res = await getFolderMediaAsync(
+          folder.id,
+          'newest',
+          mediaFilter,
+          1,
+          -1,
+          -1,
+        );
+        return {
+          ...folder,
+          count: res.totalCount,
+          photoCount: undefined,
+          videoCount: undefined,
+        };
+      } catch {
+        return folder;
+      }
+    }),
+  );
+}
+
+export async function loadScopes(
+  mediaFilter: MediaFilter,
+  demoExcludedIds?: ReadonlySet<string>,
+): Promise<ScopeOption[]> {
   if (Platform.OS === 'web') {
-    return getDemoScopes(mediaFilter);
+    return getDemoScopes(mediaFilter, demoExcludedIds);
   }
 
   if (Platform.OS === 'android' && isFlickTrashAvailable) {
@@ -363,43 +407,40 @@ function countByAlbum(items: PhotoAsset[], albumId: string | null) {
   return { photoCount, videoCount, count: photoCount + videoCount };
 }
 
-export function getDemoScopes(mediaFilter: MediaFilter): ScopeOption[] {
-  const filtered = DEMO_FRAMES.filter((f) =>
-    mediaFilter === 'all' ? true : f.mediaType === mediaFilter,
-  );
+export function getDemoScopes(
+  mediaFilter: MediaFilter,
+  excludeIds?: ReadonlySet<string>,
+): ScopeOption[] {
+  const filtered = DEMO_FRAMES.filter((f) => {
+    if (excludeIds && excludeIds.has(f.id)) return false;
+    return mediaFilter === 'all' ? true : f.mediaType === mediaFilter;
+  });
   const all = countByAlbum(filtered, null);
   const cam = countByAlbum(filtered, 'camera');
   const scr = countByAlbum(filtered, 'screenshots');
   const wa = countByAlbum(filtered, 'whatsapp');
 
-  const scopes: ScopeOption[] = [
+  return [
     {
       id: 'all',
       title: 'All Sample Media',
       relativePath: 'Sample library',
       ...all,
     },
-  ];
-  if (cam.count > 0) {
-    scopes.push({ id: 'camera', title: 'Camera', relativePath: 'DCIM/Camera', ...cam });
-  }
-  if (scr.count > 0) {
-    scopes.push({
+    { id: 'camera', title: 'Camera', relativePath: 'DCIM/Camera', ...cam },
+    {
       id: 'screenshots',
       title: 'Screenshots',
       relativePath: 'Pictures/Screenshots',
       ...scr,
-    });
-  }
-  if (wa.count > 0) {
-    scopes.push({
+    },
+    {
       id: 'whatsapp',
       title: 'WhatsApp Media',
       relativePath: 'Android/media/com.whatsapp/Media',
       ...wa,
-    });
-  }
-  return scopes;
+    },
+  ];
 }
 
 export function getDemoAssets(
