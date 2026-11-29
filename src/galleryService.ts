@@ -9,12 +9,14 @@ import {
   SortOrder,
 } from './triageEngine';
 
-const STORAGE_KEY = 'flick_triage_progress_v1';
+const LEGACY_STORAGE_KEY = 'flick_triage_progress_v1';
+const META_STORAGE_KEY = 'flick_meta_v1';
+const ARCHIVED_STORAGE_KEY = 'flick_archived_kept_v1';
 const DELETE_CHUNK_SIZE = 50;
-const FETCH_PAGE_SIZE = 200;
+const FETCH_PAGE_SIZE = 250;
 
-export interface PersistedProgress {
-  keptIds: string[];
+export interface SessionMeta {
+  sessionKeptIds: string[];
   totalKeptCount: number;
   totalDeletedCount: number;
   batchSize: number;
@@ -22,8 +24,12 @@ export interface PersistedProgress {
   themePreference: ThemePreference;
 }
 
-const DEFAULT_PROGRESS: PersistedProgress = {
-  keptIds: [],
+export interface PersistedProgress extends SessionMeta {
+  archivedKeptIds: string[];
+}
+
+const DEFAULT_META: SessionMeta = {
+  sessionKeptIds: [],
   totalKeptCount: 0,
   totalDeletedCount: 0,
   batchSize: DEFAULT_BATCH_SIZE,
@@ -33,26 +39,80 @@ const DEFAULT_PROGRESS: PersistedProgress = {
 
 export async function loadProgress(): Promise<PersistedProgress> {
   try {
-    const raw = await AsyncStorage.getItem(STORAGE_KEY);
-    if (!raw) return DEFAULT_PROGRESS;
-    const parsed = JSON.parse(raw) as Partial<PersistedProgress>;
-    const pref = parsed.themePreference;
+    const [metaRaw, archivedRaw] = await AsyncStorage.multiGet([
+      META_STORAGE_KEY,
+      ARCHIVED_STORAGE_KEY,
+    ]);
+    const metaStr = metaRaw[1];
+    const archivedStr = archivedRaw[1];
+
+    if (metaStr || archivedStr) {
+      const parsedMeta = metaStr ? (JSON.parse(metaStr) as Partial<SessionMeta>) : {};
+      const parsedArchived = archivedStr ? (JSON.parse(archivedStr) as unknown) : [];
+      const pref = parsedMeta.themePreference;
+      return {
+        archivedKeptIds: Array.isArray(parsedArchived)
+          ? (parsedArchived as string[])
+          : [],
+        sessionKeptIds: Array.isArray(parsedMeta.sessionKeptIds)
+          ? parsedMeta.sessionKeptIds
+          : [],
+        totalKeptCount:
+          typeof parsedMeta.totalKeptCount === 'number'
+            ? parsedMeta.totalKeptCount
+            : 0,
+        totalDeletedCount:
+          typeof parsedMeta.totalDeletedCount === 'number'
+            ? parsedMeta.totalDeletedCount
+            : 0,
+        batchSize:
+          typeof parsedMeta.batchSize === 'number'
+            ? parsedMeta.batchSize
+            : DEFAULT_BATCH_SIZE,
+        sortOrder: parsedMeta.sortOrder === 'oldest' ? 'oldest' : 'newest',
+        themePreference: pref === 'dark' || pref === 'light' ? pref : 'system',
+      };
+    }
+
+    // Migrate v1 monolithic key if present on an upgraded install.
+    const legacyRaw = await AsyncStorage.getItem(LEGACY_STORAGE_KEY);
+    if (!legacyRaw) return { ...DEFAULT_META, archivedKeptIds: [] };
+    const legacy = JSON.parse(legacyRaw) as Partial<
+      SessionMeta & { keptIds?: string[] }
+    >;
+    const pref = legacy.themePreference;
     return {
-      keptIds: Array.isArray(parsed.keptIds) ? parsed.keptIds : [],
-      totalKeptCount: typeof parsed.totalKeptCount === 'number' ? parsed.totalKeptCount : 0,
-      totalDeletedCount: typeof parsed.totalDeletedCount === 'number' ? parsed.totalDeletedCount : 0,
-      batchSize: typeof parsed.batchSize === 'number' ? parsed.batchSize : DEFAULT_BATCH_SIZE,
-      sortOrder: parsed.sortOrder === 'oldest' ? 'oldest' : 'newest',
+      archivedKeptIds: Array.isArray(legacy.keptIds) ? legacy.keptIds : [],
+      sessionKeptIds: [],
+      totalKeptCount:
+        typeof legacy.totalKeptCount === 'number' ? legacy.totalKeptCount : 0,
+      totalDeletedCount:
+        typeof legacy.totalDeletedCount === 'number'
+          ? legacy.totalDeletedCount
+          : 0,
+      batchSize:
+        typeof legacy.batchSize === 'number'
+          ? legacy.batchSize
+          : DEFAULT_BATCH_SIZE,
+      sortOrder: legacy.sortOrder === 'oldest' ? 'oldest' : 'newest',
       themePreference: pref === 'dark' || pref === 'light' ? pref : 'system',
     };
   } catch {
-    return DEFAULT_PROGRESS;
+    return { ...DEFAULT_META, archivedKeptIds: [] };
   }
 }
 
-export async function saveProgress(progress: PersistedProgress): Promise<void> {
+export async function saveSessionMeta(meta: SessionMeta): Promise<void> {
   try {
-    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
+    await AsyncStorage.setItem(META_STORAGE_KEY, JSON.stringify(meta));
+  } catch {
+    // Non-fatal: keep in-memory session flowing even if storage quota is tight.
+  }
+}
+
+export async function saveArchivedKeptIds(archivedIds: string[]): Promise<void> {
+  try {
+    await AsyncStorage.setItem(ARCHIVED_STORAGE_KEY, JSON.stringify(archivedIds));
   } catch {
     // Non-fatal: keep in-memory session flowing even if storage quota is tight.
   }
