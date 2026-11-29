@@ -1,6 +1,5 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
-import { Image } from 'expo-image';
 import { StatusBar } from 'expo-status-bar';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -25,8 +24,10 @@ import {
   fetchUntriagedPage,
   getDemoAssets,
   getDemoScopes,
+  getGalleryPermissionStatus,
   loadProgress,
   loadScopes,
+  openLimitedMediaPicker,
   openManageMediaSettings,
   openMediaExternally,
   PageCursor,
@@ -42,6 +43,7 @@ import { getPalette, RADII, SPACING, ThemePreference, TOUCH_MIN } from './theme'
 import {
   appendUniqueAssets,
   BucketEntry,
+  clearBucket,
   clearKeptForFolder,
   commitBucketTrash,
   countAllKeptIds,
@@ -54,6 +56,8 @@ import {
   mergeKeptForFolder,
   mergeScopesPreservingZero,
   PhotoAsset,
+  removeKeptIdForFolder,
+  rescueFromBucket,
   ScopeOption,
   SortOrder,
   swipeTopPhoto,
@@ -71,6 +75,7 @@ function FlickMain() {
   const [permissionState, setPermissionState] = useState<
     'loading' | 'granted' | 'denied' | 'blocked' | 'demo'
   >('loading');
+  const [accessPrivileges, setAccessPrivileges] = useState<'all' | 'limited' | 'none'>('all');
   const [viewMode, setViewMode] = useState<'folders' | 'deck'>('folders');
   const [scopes, setScopes] = useState<ScopeOption[]>([]);
   const [customFolders, setCustomFolders] = useState<ScopeOption[]>([]);
@@ -87,6 +92,7 @@ function FlickMain() {
   const [folderTotalCount, setFolderTotalCount] = useState(0);
   const [folderAvailableMediaCount, setFolderAvailableMediaCount] = useState(0);
   const [isFetchingMore, setIsFetchingMore] = useState(false);
+  const [isRefreshingFolders, setIsRefreshingFolders] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [bucketOpen, setBucketOpen] = useState(false);
   const [bucketExitPrompt, setBucketExitPrompt] = useState(false);
@@ -98,11 +104,21 @@ function FlickMain() {
   const [toastText, setToastText] = useState<string | null>(null);
 
   const cardRef = useRef<SwipeCardHandle>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const keptByFolderRef = useRef<KeptByFolderMap>({});
   const demoTrashedSetRef = useRef<Set<string>>(new Set());
-  const topAssetRef = useRef<PhotoAsset | undefined>(undefined);
-  topAssetRef.current = triage.queue[0];
   const scopeRequestTokenRef = useRef(0);
+  const scopesRequestTokenRef = useRef(0);
+  const isFetchingMoreRef = useRef(false);
+  const isTrashingRef = useRef(false);
+
   const activeScopeIdRef = useRef(selectedScopeId);
   activeScopeIdRef.current = selectedScopeId;
   const customFoldersRef = useRef(customFolders);
@@ -111,6 +127,20 @@ function FlickMain() {
   bucketRef.current = triage.bucket;
   const sessionKeptRef = useRef(triage.sessionKeptIds);
   sessionKeptRef.current = triage.sessionKeptIds;
+  const lastKeptAssetRef = useRef(triage.lastKeptAsset);
+  lastKeptAssetRef.current = triage.lastKeptAsset;
+  const mediaFilterRef = useRef(mediaFilter);
+  mediaFilterRef.current = mediaFilter;
+  const sortOrderRef = useRef(sortOrder);
+  sortOrderRef.current = sortOrder;
+  const hasMoreAssetsRef = useRef(hasMoreAssets);
+  hasMoreAssetsRef.current = hasMoreAssets;
+  const pageCursorRef = useRef(pageCursor);
+  pageCursorRef.current = pageCursor;
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
+  const permissionStateRef = useRef(permissionState);
+  permissionStateRef.current = permissionState;
 
   const getDemoScopeExcludeSet = useCallback((bucket: BucketEntry[]) => {
     const merged = new Set<string>(demoTrashedSetRef.current);
@@ -126,6 +156,7 @@ function FlickMain() {
     (snapshot: {
       bucketEntries: BucketEntry[];
       doneFolderIds: string[];
+      customFolders: ScopeOption[];
       totalKeptCount: number;
       totalTrashedCount: number;
       sortOrder: SortOrder;
@@ -136,33 +167,42 @@ function FlickMain() {
   );
 
   const commitSessionKeptToFolder = useCallback(
-    (folderId: string, ids: string[]) => {
+    async (folderId: string, ids: string[]) => {
       if (ids.length === 0) return;
       const updated = mergeKeptForFolder(keptByFolderRef.current, folderId, ids);
       if (updated === keptByFolderRef.current) return;
       keptByFolderRef.current = updated;
       setArchivedKeptCount(countAllKeptIds(updated));
-      void saveKeptByFolder(updated);
+      await saveKeptByFolder(updated);
     },
     [],
   );
 
   const refreshScopes = useCallback(
     async (filter: MediaFilter, demoMode: boolean, preserveEmpty = true) => {
-      const list = demoMode
-        ? getDemoScopes(filter, getDemoScopeExcludeSet(bucketRef.current))
-        : await loadScopes(filter);
-      setScopes((prev) =>
-        preserveEmpty
-          ? mergeScopesPreservingZero(prev, list, activeScopeIdRef.current)
-          : list,
-      );
-      if (!demoMode && customFoldersRef.current.length > 0) {
-        const updatedCustom = await refreshCustomFolderCounts(
-          customFoldersRef.current,
-          filter,
+      const reqId = ++scopesRequestTokenRef.current;
+      try {
+        const list = demoMode
+          ? getDemoScopes(filter, getDemoScopeExcludeSet(bucketRef.current))
+          : await loadScopes(filter);
+        if (!mountedRef.current || reqId !== scopesRequestTokenRef.current) return;
+        setScopes((prev) =>
+          preserveEmpty
+            ? mergeScopesPreservingZero(prev, list, activeScopeIdRef.current)
+            : list,
         );
-        setCustomFolders(updatedCustom);
+        if (!demoMode && customFoldersRef.current.length > 0) {
+          const updatedCustom = await refreshCustomFolderCounts(
+            customFoldersRef.current,
+            filter,
+          );
+          if (!mountedRef.current || reqId !== scopesRequestTokenRef.current) return;
+          setCustomFolders(updatedCustom);
+        }
+      } catch {
+        if (mountedRef.current && reqId === scopesRequestTokenRef.current) {
+          setToastText('Could not refresh device folders');
+        }
       }
     },
     [getDemoScopeExcludeSet],
@@ -179,6 +219,7 @@ function FlickMain() {
       overrideSessionKept?: string[];
     }) => {
       const reqId = ++scopeRequestTokenRef.current;
+      isFetchingMoreRef.current = false;
       const activeSessionKept = params.overrideSessionKept ?? sessionKeptRef.current;
       const extraSet =
         params.extraSkipIds && params.extraSkipIds.length > 0
@@ -206,6 +247,7 @@ function FlickMain() {
           params.filter,
           skip,
         );
+        if (!mountedRef.current || reqId !== scopeRequestTokenRef.current) return;
         setTriage((prev) => ({
           ...prev,
           queue: demoAssets,
@@ -230,8 +272,10 @@ function FlickMain() {
           mediaFilter: params.filter,
           skipIds: skip,
           targetCount: 16,
+          shouldCancel: () =>
+            !mountedRef.current || reqId !== scopeRequestTokenRef.current,
         });
-        if (reqId !== scopeRequestTokenRef.current) return;
+        if (!mountedRef.current || reqId !== scopeRequestTokenRef.current) return;
         const inFolderBucket = countBucketForScope(bucketRef.current, params.scopeId);
         const availableMedia = Math.max(0, page.unskippedTotalCount - inFolderBucket);
 
@@ -252,11 +296,11 @@ function FlickMain() {
         setHasMoreAssets(page.hasNextPage);
         setPageCursor(page.cursor);
       } catch {
-        if (reqId === scopeRequestTokenRef.current) {
+        if (mountedRef.current && reqId === scopeRequestTokenRef.current) {
           setToastText('Could not load folder items');
         }
       } finally {
-        if (reqId === scopeRequestTokenRef.current) {
+        if (mountedRef.current && reqId === scopeRequestTokenRef.current) {
           setIsFetchingMore(false);
         }
       }
@@ -266,49 +310,72 @@ function FlickMain() {
 
   const bootstrap = useCallback(
     async (forceDemo = false) => {
-      const progress = await loadProgress();
-      keptByFolderRef.current = progress.keptByFolder;
-      setArchivedKeptCount(countAllKeptIds(progress.keptByFolder));
-      setDoneFolderIds(progress.doneFolderIds);
-      setSortOrder(progress.sortOrder);
-      setMediaFilter(progress.mediaFilter);
-      setThemePreference(progress.themePreference);
-      setManageMediaAllowed(canManageMedia());
+      try {
+        const progress = await loadProgress();
+        if (!mountedRef.current) return;
+        keptByFolderRef.current = progress.keptByFolder;
+        setArchivedKeptCount(countAllKeptIds(progress.keptByFolder));
+        setDoneFolderIds(progress.doneFolderIds);
+        setCustomFolders(progress.customFolders);
+        customFoldersRef.current = progress.customFolders;
+        setSortOrder(progress.sortOrder);
+        setMediaFilter(progress.mediaFilter);
+        setThemePreference(progress.themePreference);
+        setManageMediaAllowed(canManageMedia());
 
-      const initialState = createInitialTriageState(
-        progress.totalKeptCount,
-        progress.totalTrashedCount,
-        progress.bucketEntries,
-      );
-      bucketRef.current = initialState.bucket;
-      setTriage(initialState);
-
-      if (forceDemo || Platform.OS === 'web') {
-        setScopes(
-          getDemoScopes(
-            progress.mediaFilter,
-            getDemoScopeExcludeSet(progress.bucketEntries),
-          ),
+        const initialState = createInitialTriageState(
+          progress.totalKeptCount,
+          progress.totalTrashedCount,
+          progress.bucketEntries,
         );
-        setPermissionState('demo');
+        bucketRef.current = initialState.bucket;
+        setTriage(initialState);
+
+        if (forceDemo || Platform.OS === 'web') {
+          setAccessPrivileges('all');
+          setScopes(
+            getDemoScopes(
+              progress.mediaFilter,
+              getDemoScopeExcludeSet(progress.bucketEntries),
+            ),
+          );
+          setPermissionState('demo');
+          setViewMode('folders');
+          return;
+        }
+
+        const perm = await requestGalleryPermission();
+        if (!mountedRef.current) return;
+        setAccessPrivileges(perm.accessPrivileges);
+        if (perm.status === 'blocked') {
+          setPermissionState('blocked');
+          return;
+        }
+        if (perm.status !== 'granted') {
+          setPermissionState('denied');
+          return;
+        }
+
+        setPermissionState('granted');
+        const scopeList = await loadScopes(progress.mediaFilter);
+        if (!mountedRef.current) return;
+        setScopes(scopeList);
+        if (progress.customFolders.length > 0) {
+          const updatedCustom = await refreshCustomFolderCounts(
+            progress.customFolders,
+            progress.mediaFilter,
+          );
+          if (mountedRef.current) {
+            setCustomFolders(updatedCustom);
+          }
+        }
         setViewMode('folders');
-        return;
-      }
-
-      const perm = await requestGalleryPermission();
-      if (perm === 'blocked') {
-        setPermissionState('blocked');
-        return;
-      }
-      if (perm !== 'granted') {
+      } catch {
+        if (!mountedRef.current) return;
+        setAccessPrivileges('none');
         setPermissionState('denied');
-        return;
+        setToastText('Could not access device gallery permissions');
       }
-
-      setPermissionState('granted');
-      const scopeList = await loadScopes(progress.mediaFilter);
-      setScopes(scopeList);
-      setViewMode('folders');
     },
     [getDemoScopeExcludeSet],
   );
@@ -320,6 +387,7 @@ function FlickMain() {
   const latestSnapshotRef = useRef({
     bucketEntries: triage.bucket,
     doneFolderIds,
+    customFolders,
     totalKeptCount: triage.totalKeptCount,
     totalTrashedCount: triage.totalTrashedCount,
     sortOrder,
@@ -329,6 +397,7 @@ function FlickMain() {
   latestSnapshotRef.current = {
     bucketEntries: triage.bucket,
     doneFolderIds,
+    customFolders,
     totalKeptCount: triage.totalKeptCount,
     totalTrashedCount: triage.totalTrashedCount,
     sortOrder,
@@ -340,9 +409,17 @@ function FlickMain() {
     if (permissionState === 'loading') return;
     const timer = setTimeout(() => {
       void persistMetaNow(latestSnapshotRef.current);
+      if (sessionKeptRef.current.length > 0) {
+        void commitSessionKeptToFolder(
+          activeScopeIdRef.current,
+          sessionKeptRef.current,
+        );
+      }
     }, 800);
     return () => clearTimeout(timer);
   }, [
+    commitSessionKeptToFolder,
+    customFolders,
     doneFolderIds,
     mediaFilter,
     permissionState,
@@ -350,63 +427,112 @@ function FlickMain() {
     sortOrder,
     themePreference,
     triage.bucket,
+    triage.sessionKeptIds,
     triage.totalTrashedCount,
     triage.totalKeptCount,
   ]);
 
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (permissionState !== 'loading') {
-        if (nextState === 'background' || nextState === 'inactive') {
-          void persistMetaNow(latestSnapshotRef.current);
-        } else if (nextState === 'active') {
-          setManageMediaAllowed(canManageMedia());
-          if (permissionState === 'denied' || permissionState === 'blocked') {
-            void bootstrap(false);
-          }
+      const currentPerm = permissionStateRef.current;
+      if (currentPerm === 'loading') return;
+
+      if (nextState === 'background' || nextState === 'inactive') {
+        void persistMetaNow(latestSnapshotRef.current);
+        if (sessionKeptRef.current.length > 0) {
+          void commitSessionKeptToFolder(
+            activeScopeIdRef.current,
+            sessionKeptRef.current,
+          );
+        }
+      } else if (nextState === 'active') {
+        setManageMediaAllowed(canManageMedia());
+        if (Platform.OS !== 'web' && currentPerm !== 'demo') {
+          void getGalleryPermissionStatus()
+            .then((perm) => {
+              if (!mountedRef.current) return;
+              setAccessPrivileges(perm.accessPrivileges);
+              if (currentPerm === 'granted' && perm.status !== 'granted') {
+                setPermissionState(perm.status === 'blocked' ? 'blocked' : 'denied');
+                setViewMode('folders');
+                return;
+              }
+              if (
+                (currentPerm === 'denied' || currentPerm === 'blocked') &&
+                perm.status === 'granted'
+              ) {
+                void bootstrap(false);
+                return;
+              }
+              if (perm.status === 'granted' && viewModeRef.current === 'folders') {
+                void refreshScopes(mediaFilterRef.current, false);
+              }
+            })
+            .catch(() => {
+              // Ignore transient foreground permission query error
+            });
         }
       }
     });
     return () => sub.remove();
-  }, [bootstrap, permissionState, persistMetaNow]);
+  }, [bootstrap, commitSessionKeptToFolder, persistMetaNow, refreshScopes]);
 
-  // Prefetch next MediaStore page cleanly via keyset cursor when queue runs low
-  useEffect(() => {
+  // Prefetch next MediaStore page cleanly via keyset cursor without self-canceling on state updates
+  const maybePrefetchNextPage = useCallback(() => {
     if (
-      viewMode !== 'deck' ||
-      permissionState !== 'granted' ||
-      !hasMoreAssets ||
-      isFetchingMore ||
-      triage.queue.length > 24
+      viewModeRef.current !== 'deck' ||
+      permissionStateRef.current !== 'granted' ||
+      !hasMoreAssetsRef.current ||
+      isFetchingMoreRef.current
     ) {
       return;
     }
 
-    let cancelled = false;
     const reqId = scopeRequestTokenRef.current;
+    const scopeId = activeScopeIdRef.current;
+    const order = sortOrderRef.current;
+    const filter = mediaFilterRef.current;
+    const cursor = pageCursorRef.current;
+
+    isFetchingMoreRef.current = true;
     setIsFetchingMore(true);
 
     const excluded = getExcludedIdsForScope(
       keptByFolderRef.current,
-      selectedScopeId,
-      triage.sessionKeptIds,
-      triage.bucket,
+      scopeId,
+      sessionKeptRef.current,
+      bucketRef.current,
     );
 
     void fetchUntriagedPage({
-      scopeId: selectedScopeId,
-      sortOrder,
-      mediaFilter,
-      cursor: pageCursor,
+      scopeId,
+      sortOrder: order,
+      mediaFilter: filter,
+      cursor,
       targetCount: 60,
       skipIds: excluded,
+      shouldCancel: () =>
+        !mountedRef.current || reqId !== scopeRequestTokenRef.current,
     })
       .then((page) => {
-        if (cancelled || reqId !== scopeRequestTokenRef.current) return;
+        if (!mountedRef.current || reqId !== scopeRequestTokenRef.current) return;
+        const latestExcluded = getExcludedIdsForScope(
+          keptByFolderRef.current,
+          scopeId,
+          sessionKeptRef.current,
+          bucketRef.current,
+        );
         setTriage((prev) => {
-          const nextQueue = appendUniqueAssets(prev.queue, page.assets, excluded);
+          const nextQueue = appendUniqueAssets(prev.queue, page.assets, latestExcluded);
           if (!page.hasNextPage) {
             setFolderTotalCount(prev.folderReviewedCount + nextQueue.length);
+          } else if (page.scannedSkippedCount > 0) {
+            setFolderTotalCount((prevTotal) =>
+              Math.max(
+                prev.folderReviewedCount + nextQueue.length,
+                prevTotal - page.scannedSkippedCount,
+              ),
+            );
           }
           return {
             ...prev,
@@ -417,47 +543,29 @@ function FlickMain() {
         setPageCursor(page.cursor);
       })
       .catch(() => {
-        if (!cancelled && reqId === scopeRequestTokenRef.current) {
+        if (mountedRef.current && reqId === scopeRequestTokenRef.current) {
           setToastText('Could not load additional items');
         }
       })
       .finally(() => {
-        if (!cancelled && reqId === scopeRequestTokenRef.current) {
+        isFetchingMoreRef.current = false;
+        if (mountedRef.current) {
           setIsFetchingMore(false);
         }
       });
+  }, []);
 
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    hasMoreAssets,
-    isFetchingMore,
-    mediaFilter,
-    pageCursor,
-    permissionState,
-    selectedScopeId,
-    sortOrder,
-    triage.bucket,
-    triage.queue.length,
-    triage.sessionKeptIds,
-    viewMode,
-  ]);
-
-  // Pre-warm disk cache only for upcoming photos
   useEffect(() => {
-    if (Platform.OS === 'web' || viewMode !== 'deck') return;
-    const uris: string[] = [];
-    for (let i = 1; i <= 3; i++) {
-      const item = triage.queue[i];
-      if (item && item.mediaType !== 'video' && typeof item.uri === 'string') {
-        uris.push(item.uri);
-      }
+    if (
+      viewMode !== 'deck' ||
+      permissionState !== 'granted' ||
+      !hasMoreAssets ||
+      triage.queue.length > 24
+    ) {
+      return;
     }
-    if (uris.length > 0) {
-      void Image.prefetch(uris, 'disk');
-    }
-  }, [triage.queue, viewMode]);
+    maybePrefetchNextPage();
+  }, [hasMoreAssets, maybePrefetchNextPage, permissionState, triage.queue.length, viewMode]);
 
   useEffect(() => {
     if (!toastText) return;
@@ -465,16 +573,31 @@ function FlickMain() {
     return () => clearTimeout(t);
   }, [toastText]);
 
+  const resetDeckForLoad = useCallback((fallbackCount = 0) => {
+    scopeRequestTokenRef.current++;
+    isFetchingMoreRef.current = false;
+    setTriage((prev) => ({
+      ...prev,
+      queue: [],
+      sessionKeptIds: [],
+      lastKeptAsset: null,
+      folderReviewedCount: 0,
+      folderTrashedCount: 0,
+      folderKeptCount: 0,
+    }));
+    setHasMoreAssets(false);
+    setPageCursor(undefined);
+    setFolderTotalCount(fallbackCount);
+    setFolderAvailableMediaCount(fallbackCount);
+    setIsFetchingMore(true);
+  }, []);
+
   const handleOpenFolder = useCallback(
     async (scope: ScopeOption) => {
-      commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
+      void commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
       setSelectedScopeId(scope.id);
       activeScopeIdRef.current = scope.id;
-      setTriage((prev) => ({
-        ...prev,
-        sessionKeptIds: [],
-        lastKeptAsset: null,
-      }));
+      resetDeckForLoad(scope.count);
       setViewMode('deck');
       await loadQueueForScope({
         scopeId: scope.id,
@@ -485,7 +608,7 @@ function FlickMain() {
         overrideSessionKept: [],
       });
     },
-    [commitSessionKeptToFolder, loadQueueForScope, mediaFilter, permissionState, sortOrder],
+    [commitSessionKeptToFolder, loadQueueForScope, mediaFilter, permissionState, resetDeckForLoad, sortOrder],
   );
 
   const handleBrowseSystemFolder = useCallback(async () => {
@@ -502,12 +625,38 @@ function FlickMain() {
     }
   }, [handleOpenFolder, mediaFilter]);
 
+  const handleManualRefreshFolders = useCallback(async () => {
+    setIsRefreshingFolders(true);
+    try {
+      await refreshScopes(mediaFilter, permissionState === 'demo');
+    } finally {
+      if (mountedRef.current) {
+        setIsRefreshingFolders(false);
+      }
+    }
+  }, [mediaFilter, permissionState, refreshScopes]);
+
+  const handleManageLimitedAccess = useCallback(async () => {
+    const opened = await openLimitedMediaPicker();
+    if (!opened) {
+      setToastText('Could not open system media picker');
+      return;
+    }
+    const perm = await getGalleryPermissionStatus().catch(() => null);
+    if (perm && mountedRef.current) {
+      setAccessPrivileges(perm.accessPrivileges);
+    }
+    await refreshScopes(mediaFilter, false);
+  }, [mediaFilter, refreshScopes]);
+
   const handleBackToFolders = useCallback(() => {
     scopeRequestTokenRef.current++;
+    isFetchingMoreRef.current = false;
     setIsFetchingMore(false);
-    commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
+    void commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
     setTriage((prev) => ({
       ...prev,
+      queue: [],
       sessionKeptIds: [],
       lastKeptAsset: null,
     }));
@@ -534,7 +683,10 @@ function FlickMain() {
         handleBackToFolders();
         return true;
       }
-      if (triage.bucket.length > 0) {
+      if (
+        triage.bucket.length > 0 &&
+        (permissionState === 'granted' || permissionState === 'demo')
+      ) {
         setBucketExitPrompt(true);
         setBucketError(null);
         setBucketOpen(true);
@@ -547,6 +699,7 @@ function FlickMain() {
     bucketOpen,
     handleBackToFolders,
     isTrashingBucket,
+    permissionState,
     settingsOpen,
     triage.bucket.length,
     viewMode,
@@ -567,11 +720,7 @@ function FlickMain() {
         setToastText('Folder reopened — remaining items ready to review');
 
         if (viewMode === 'deck' && activeScopeIdRef.current === folderId) {
-          setTriage((prev) => ({
-            ...prev,
-            sessionKeptIds: [],
-            lastKeptAsset: null,
-          }));
+          resetDeckForLoad(0);
           await loadQueueForScope({
             scopeId: folderId,
             order: sortOrder,
@@ -584,7 +733,7 @@ function FlickMain() {
         setToastText('Folder marked as Done');
       }
     },
-    [doneFolderSet, loadQueueForScope, mediaFilter, permissionState, sortOrder, viewMode],
+    [doneFolderSet, loadQueueForScope, mediaFilter, permissionState, resetDeckForLoad, sortOrder, viewMode],
   );
 
   const handleMarkDoneAndGoBack = useCallback(() => {
@@ -606,11 +755,7 @@ function FlickMain() {
       setDoneFolderIds((prev) => toggleDoneFolderId(prev, scopeId));
     }
 
-    setTriage((prev) => ({
-      ...prev,
-      sessionKeptIds: [],
-      lastKeptAsset: null,
-    }));
+    resetDeckForLoad(0);
     await loadQueueForScope({
       scopeId,
       order: sortOrder,
@@ -618,7 +763,7 @@ function FlickMain() {
       demoMode: permissionState === 'demo',
       overrideSessionKept: [],
     });
-  }, [doneFolderSet, loadQueueForScope, mediaFilter, permissionState, sortOrder]);
+  }, [doneFolderSet, loadQueueForScope, mediaFilter, permissionState, resetDeckForLoad, sortOrder]);
 
   const handleSwipeComplete = useCallback((action: TriageAction) => {
     if (Platform.OS !== 'web') {
@@ -634,6 +779,18 @@ function FlickMain() {
 
   // Only Keep can be undone; left-swiped items queue into the Bucket for Android Recycle Bin.
   const handleUndoKeep = useCallback(() => {
+    const undone = lastKeptAssetRef.current;
+    if (!undone) return;
+    const nextKept = removeKeptIdForFolder(
+      keptByFolderRef.current,
+      activeScopeIdRef.current,
+      undone.id,
+    );
+    if (nextKept !== keptByFolderRef.current) {
+      keptByFolderRef.current = nextKept;
+      setArchivedKeptCount(countAllKeptIds(nextKept));
+      void saveKeptByFolder(nextKept);
+    }
     setTriage((prev) => undoLastKeep(prev));
   }, []);
 
@@ -647,9 +804,14 @@ function FlickMain() {
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft') cardRef.current?.triggerSwipe('trash');
-      if (e.key === 'ArrowRight') cardRef.current?.triggerSwipe('keep');
-      if (e.key.toLowerCase() === 'z' || e.key === 'Backspace') {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        cardRef.current?.triggerSwipe('trash');
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        cardRef.current?.triggerSwipe('keep');
+      } else if (e.key.toLowerCase() === 'z' || e.key === 'Backspace') {
         handleUndoKeep();
       }
     };
@@ -663,7 +825,21 @@ function FlickMain() {
     setBucketOpen(true);
   }, []);
 
+  const handleRescueFromBucket = useCallback((assetId: string) => {
+    setBucketError(null);
+    setTriage((prev) => rescueFromBucket(prev, assetId, activeScopeIdRef.current));
+    setToastText('Item removed from Trash Bucket');
+  }, []);
+
+  const handleRescueAllFromBucket = useCallback(() => {
+    setBucketError(null);
+    setTriage((prev) => clearBucket(prev, activeScopeIdRef.current));
+    setBucketOpen(false);
+    setToastText('Cleared all items from Trash Bucket');
+  }, []);
+
   const handleMoveBucketToRecycleBin = useCallback(async () => {
+    if (isTrashingRef.current) return;
     const entries = bucketRef.current;
     if (entries.length === 0) {
       setBucketOpen(false);
@@ -671,6 +847,7 @@ function FlickMain() {
       return;
     }
 
+    isTrashingRef.current = true;
     setIsTrashingBucket(true);
     setBucketError(null);
     const isDemo = permissionState === 'demo';
@@ -705,6 +882,7 @@ function FlickMain() {
       void refreshScopes(mediaFilter, isDemo);
 
       const movedCount = result.trashedIds.length;
+      const missingCount = result.notFoundIds.length;
       if (result.status === 'partial') {
         setBucketError(
           `Moved ${movedCount} to Recycle Bin; remaining items stayed in Bucket after cancel.`,
@@ -715,45 +893,56 @@ function FlickMain() {
       setBucketOpen(false);
       const shouldExitAfter = bucketExitPrompt;
       setBucketExitPrompt(false);
-      setToastText(
-        `Moved ${movedCount} ${movedCount === 1 ? 'item' : 'items'} to Recycle Bin`,
-      );
+      if (movedCount === 0 && missingCount > 0) {
+        setToastText(
+          `Removed ${missingCount} already-deleted ${missingCount === 1 ? 'item' : 'items'} from Bucket`,
+        );
+      } else {
+        setToastText(
+          `Moved ${movedCount} ${movedCount === 1 ? 'item' : 'items'} to Recycle Bin`,
+        );
+      }
 
       if (shouldExitAfter && Platform.OS === 'android') {
-        void persistMetaNow({
-          ...latestSnapshotRef.current,
-          bucketEntries: [],
-          totalTrashedCount: latestSnapshotRef.current.totalTrashedCount + movedCount,
-        }).finally(() => {
+        void Promise.all([
+          commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current),
+          persistMetaNow({
+            ...latestSnapshotRef.current,
+            bucketEntries: [],
+            totalTrashedCount: latestSnapshotRef.current.totalTrashedCount + movedCount,
+          }),
+        ]).finally(() => {
           BackHandler.exitApp();
         });
       }
     } catch {
       setBucketError('Could not move Bucket items to Recycle Bin. Try again.');
     } finally {
-      setIsTrashingBucket(false);
+      isTrashingRef.current = false;
+      if (mountedRef.current) {
+        setIsTrashingBucket(false);
+      }
     }
-  }, [bucketExitPrompt, mediaFilter, permissionState, persistMetaNow, refreshScopes]);
+  }, [bucketExitPrompt, commitSessionKeptToFolder, mediaFilter, permissionState, persistMetaNow, refreshScopes]);
 
   const handleExitKeepInBucket = useCallback(() => {
     setBucketOpen(false);
     setBucketExitPrompt(false);
-    void persistMetaNow(latestSnapshotRef.current).finally(() => {
+    void Promise.all([
+      commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current),
+      persistMetaNow(latestSnapshotRef.current),
+    ]).finally(() => {
       if (Platform.OS === 'android') {
         BackHandler.exitApp();
       }
     });
-  }, [persistMetaNow]);
+  }, [commitSessionKeptToFolder, persistMetaNow]);
 
   const handleSortChange = async (nextOrder: SortOrder) => {
-    commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
+    void commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
     setSortOrder(nextOrder);
-    setTriage((prev) => ({
-      ...prev,
-      sessionKeptIds: [],
-      lastKeptAsset: null,
-    }));
     if (viewMode === 'deck') {
+      resetDeckForLoad(0);
       await loadQueueForScope({
         scopeId: selectedScopeId,
         order: nextOrder,
@@ -761,17 +950,19 @@ function FlickMain() {
         demoMode: permissionState === 'demo',
         overrideSessionKept: [],
       });
+    } else {
+      setTriage((prev) => ({ ...prev, sessionKeptIds: [], lastKeptAsset: null }));
     }
   };
 
   const handleMediaFilterChange = async (nextFilter: MediaFilter) => {
-    commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
+    void commitSessionKeptToFolder(activeScopeIdRef.current, sessionKeptRef.current);
     setMediaFilter(nextFilter);
-    setTriage((prev) => ({
-      ...prev,
-      sessionKeptIds: [],
-      lastKeptAsset: null,
-    }));
+    if (viewMode === 'deck') {
+      resetDeckForLoad(0);
+    } else {
+      setTriage((prev) => ({ ...prev, sessionKeptIds: [], lastKeptAsset: null }));
+    }
     await refreshScopes(nextFilter, permissionState === 'demo', false);
     if (viewMode === 'deck') {
       await loadQueueForScope({
@@ -789,11 +980,11 @@ function FlickMain() {
     keptByFolderRef.current = {};
     setArchivedKeptCount(0);
     void saveKeptByFolder({});
-    setTriage((prev) => ({
-      ...prev,
-      sessionKeptIds: [],
-      lastKeptAsset: null,
-    }));
+    if (viewMode === 'deck') {
+      resetDeckForLoad(0);
+    } else {
+      setTriage((prev) => ({ ...prev, sessionKeptIds: [], lastKeptAsset: null }));
+    }
     await refreshScopes(mediaFilter, permissionState === 'demo');
     if (viewMode === 'deck') {
       await loadQueueForScope({
@@ -807,9 +998,19 @@ function FlickMain() {
     setToastText('Previously kept items restored to folders');
   };
 
-  const handlePlayVideo = useCallback((asset: PhotoAsset) => {
+  const handlePlayVideo = useCallback(async (asset: PhotoAsset) => {
     if (typeof asset.uri !== 'string') return;
-    void openMediaExternally(asset.uri, asset.mediaType ?? 'video');
+    const opened = await openMediaExternally(asset.uri, asset.mediaType ?? 'video');
+    if (!opened && mountedRef.current) {
+      setToastText('No video player app available');
+    }
+  }, []);
+
+  const handleOpenManageMedia = useCallback(async () => {
+    const opened = await openManageMediaSettings();
+    if (!opened && mountedRef.current) {
+      setToastText('Media management setting is unavailable on this device');
+    }
   }, []);
 
   const handlePressTrash = useCallback(() => {
@@ -819,6 +1020,19 @@ function FlickMain() {
   const handlePressKeep = useCallback(() => {
     cardRef.current?.triggerSwipe('keep');
   }, []);
+
+  const totalKeptTrackingCount = useMemo(
+    () =>
+      countAllKeptIds(
+        mergeKeptForFolder(
+          keptByFolderRef.current,
+          selectedScopeId,
+          triage.sessionKeptIds,
+        ),
+      ),
+    // archivedKeptCount ensures memo recomputes whenever keptByFolderRef mutates
+    [archivedKeptCount, selectedScopeId, triage.sessionKeptIds],
+  );
 
   const rawScopes =
     customFolders.length === 0
@@ -859,7 +1073,11 @@ function FlickMain() {
 
   const remainingUnbucketedInFolder = Math.max(
     0,
-    folderAvailableMediaCount - triage.folderTrashedCount,
+    folderAvailableMediaCount -
+      Math.max(
+        triage.folderTrashedCount,
+        countBucketForScope(triage.bucket, selectedScopeId),
+      ),
   );
   const hasKeptToReReview =
     !topAsset && !isFetchingMore && remainingUnbucketedInFolder > 0;
@@ -933,6 +1151,7 @@ function FlickMain() {
           <FolderBrowser
             palette={palette}
             isDemoMode={permissionState === 'demo'}
+            isLimitedAccess={accessPrivileges === 'limited'}
             canBrowseSystemFolder={
               permissionState === 'granted' && isFlickTrashAvailable
             }
@@ -940,9 +1159,13 @@ function FlickMain() {
             selectedScopeId={selectedScopeId}
             doneFolderIds={doneFolderSet}
             bucketCount={triage.bucket.length}
+            refreshing={isRefreshingFolders}
+            onRefresh={() => void handleManualRefreshFolders()}
             onSelectFolder={(scope) => void handleOpenFolder(scope)}
             onToggleFolderDone={(id) => void handleToggleFolderDone(id)}
             onBrowseSystemFolder={() => void handleBrowseSystemFolder()}
+            onManageLimitedAccess={() => void handleManageLimitedAccess()}
+            onRequestRealLibrary={() => void bootstrap(false)}
             onOpenBucket={handleOpenBucket}
             onOpenSettings={() => setSettingsOpen(true)}
           />
@@ -1281,22 +1504,22 @@ function FlickMain() {
                 </Text>
               </Pressable>
 
-              {triage.lastKeptAsset ? (
-                <Pressable
-                  onPress={handleUndoKeep}
-                  style={[
-                    styles.undoKeepBtn,
-                    {
-                      backgroundColor: palette.surfaceTonal,
-                      borderColor: palette.outline,
-                    },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityLabel="Undo last keep"
-                >
-                  <Ionicons name="arrow-undo" size={18} color={palette.ink} />
-                </Pressable>
-              ) : null}
+              <Pressable
+                disabled={!triage.lastKeptAsset}
+                onPress={handleUndoKeep}
+                style={[
+                  styles.undoKeepBtn,
+                  {
+                    backgroundColor: palette.surfaceTonal,
+                    borderColor: palette.outline,
+                    opacity: triage.lastKeptAsset ? 1 : 0.35,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel="Undo last keep"
+              >
+                <Ionicons name="arrow-undo" size={18} color={palette.ink} />
+              </Pressable>
 
               <Pressable
                 disabled={!topAsset}
@@ -1345,6 +1568,8 @@ function FlickMain() {
           isTrashing={isTrashingBucket}
           isExitPrompt={bucketExitPrompt}
           errorMessage={bucketError}
+          onRescueItem={handleRescueFromBucket}
+          onRescueAll={handleRescueAllFromBucket}
           onMoveToRecycleBin={() => void handleMoveBucketToRecycleBin()}
           onExitKeepInBucket={handleExitKeepInBucket}
           onClose={() => {
@@ -1361,7 +1586,7 @@ function FlickMain() {
           sortOrder={sortOrder}
           mediaFilter={mediaFilter}
           themePreference={themePreference}
-          keptCount={archivedKeptCount + triage.sessionKeptIds.length}
+          keptCount={totalKeptTrackingCount}
           canManageMediaSilently={manageMediaAllowed}
           supportsManageMedia={
             Platform.OS === 'android' && isFlickTrashAvailable
@@ -1369,7 +1594,7 @@ function FlickMain() {
           onSelectSort={(order) => void handleSortChange(order)}
           onSelectMediaFilter={(filter) => void handleMediaFilterChange(filter)}
           onSelectTheme={(pref) => setThemePreference(pref)}
-          onOpenManageMediaSettings={() => void openManageMediaSettings()}
+          onOpenManageMediaSettings={() => void handleOpenManageMedia()}
           onResetKeptHistory={() => void handleResetKept()}
           onClose={() => setSettingsOpen(false)}
         />
