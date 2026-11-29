@@ -50,7 +50,7 @@ test('app.json and app.config.js enforce photo+video access, minimal blocked per
   }
 });
 
-test('native trash module uses MediaStore.createTrashRequest and exposes no permanent delete or untrash command', () => {
+test('native trash module enforces MediaStore Trash security, parameterized SQL, and no restore/delete', () => {
   const ktSrc = fs.readFileSync(
     path.join(
       rootDir,
@@ -72,11 +72,30 @@ test('native trash module uses MediaStore.createTrashRequest and exposes no perm
     'utf8',
   );
 
+  // Only Recycle Bin APIs; zero permanent delete or restore commands
   assert.match(ktSrc, /MediaStore\.createTrashRequest\(/);
   assert.equal(ktSrc.includes('createDeleteRequest'), false);
+  assert.equal(ktSrc.includes('contentResolver.delete'), false);
   assert.equal(/createTrashRequest\([^)]*,\s*false\s*\)/.test(ktSrc), false);
   assert.equal(gallerySrc.includes('deleteAssetsAsync'), false);
   assert.match(gallerySrc, /moveToTrashAsync/);
+
+  // Android API guards, URI scheme validation, SQL parameterization, mutex & bounds
+  assert.match(ktSrc, /Build\.VERSION_CODES\.R/);
+  assert.match(ktSrc, /Build\.VERSION_CODES\.S/);
+  assert.match(ktSrc, /toLongOrNull\(\)/);
+  assert.match(ktSrc, /limit\.coerceIn\(1,\s*500\)/);
+  assert.match(ktSrc, /startsWith\("content:\/\/media\/"\)/);
+  assert.match(ktSrc, /launcherMutex\.withLock/);
+  assert.match(ktSrc, /BUCKET_ID\}\s*=\s*\?/);
+  assert.match(ktSrc, /TrashContractInput\(val uriStrings: List<String>\)/);
+});
+
+test('.gitignore excludes signing keystores and generated native outputs', () => {
+  const gitignore = fs.readFileSync(path.join(rootDir, '.gitignore'), 'utf8');
+  for (const entry of ['*.jks', '*.keystore', '/android', '/ios', '.env']) {
+    assert.ok(gitignore.includes(entry), `Expected .gitignore to ignore ${entry}`);
+  }
 });
 
 test('withReleaseSigning targets release buildType without altering debug signing', () => {
