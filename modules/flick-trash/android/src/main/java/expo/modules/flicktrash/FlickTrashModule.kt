@@ -9,6 +9,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
@@ -77,6 +78,10 @@ private data class FolderAccumulator(
 )
 
 class FlickTrashModule : Module() {
+  companion object {
+    private val MEDIA_VIEW_URI_REGEX = Regex("^content://media/[a-zA-Z0-9_]+/(images|video)/media/\\d+$")
+  }
+
   private val context: Context
     get() = appContext.reactContext ?: throw Exceptions.ReactContextLost()
 
@@ -117,7 +122,7 @@ class FlickTrashModule : Module() {
     }
 
     AsyncFunction("openMediaAsync") { uriString: String, mediaType: String ->
-      if (!uriString.startsWith("content://media/")) {
+      if (!uriString.startsWith("content://media/") || !MEDIA_VIEW_URI_REGEX.matches(uriString)) {
         return@AsyncFunction false
       }
       val activity = appContext.currentActivity ?: return@AsyncFunction false
@@ -242,8 +247,12 @@ class FlickTrashModule : Module() {
       val end = minOf(idx + chunkSize, remainingPairs.size)
       val chunk = remainingPairs.subList(idx, end)
       val uriStrings = chunk.map { it.second.toString() }
-      val accepted = launcherMutex.withLock {
-        trashLauncher.launch(TrashContractInput(uriStrings))
+      val accepted = try {
+        launcherMutex.withLock {
+          trashLauncher.launch(TrashContractInput(uriStrings))
+        }
+      } catch (_: Exception) {
+        false
       }
       if (accepted) {
         for (pair in chunk) {
@@ -284,6 +293,17 @@ class FlickTrashModule : Module() {
     }
   }
 
+  private fun hasLikeWildcards(value: String): Boolean {
+    return value.indexOf('%') >= 0 || value.indexOf('_') >= 0 || value.indexOf('\\') >= 0
+  }
+
+  private fun escapeLikePattern(value: String): String {
+    return value
+      .replace("\\", "\\\\")
+      .replace("%", "\\%")
+      .replace("_", "\\_")
+  }
+
   private fun buildFolderFilterClause(folderId: String, mediaFilter: String): Pair<String, Array<String>?> {
     val baseClause = buildMediaFilterClause(mediaFilter)
     if (folderId == "all" || folderId.isBlank()) {
@@ -292,14 +312,43 @@ class FlickTrashModule : Module() {
     if (folderId.startsWith("tree:")) {
       val payload = folderId.removePrefix("tree:")
       val sep = payload.indexOf(':')
+      val volumeId = (if (sep >= 0) payload.substring(0, sep) else "primary").ifBlank { "primary" }
       val subPath = if (sep >= 0) payload.substring(sep + 1).trim('/') else ""
-      if (subPath.isEmpty()) {
+      if (subPath.isEmpty() && volumeId == "primary") {
         return Pair(baseClause, null)
       }
-      return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        Pair("$baseClause AND ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?", arrayOf("$subPath/%"))
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val volumeName = if (volumeId == "primary") {
+          MediaStore.VOLUME_EXTERNAL_PRIMARY
+        } else {
+          volumeId.lowercase()
+        }
+        if (subPath.isEmpty()) {
+          return Pair("$baseClause AND ${MediaStore.MediaColumns.VOLUME_NAME} = ?", arrayOf(volumeName))
+        }
+        val (likeOp, likeArg) = if (hasLikeWildcards(subPath)) {
+          Pair("LIKE ? ESCAPE '\\'", "${escapeLikePattern(subPath)}/%")
+        } else {
+          Pair("LIKE ?", "$subPath/%")
+        }
+        return Pair(
+          "$baseClause AND ${MediaStore.MediaColumns.VOLUME_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} $likeOp",
+          arrayOf(volumeName, likeArg)
+        )
       } else {
-        Pair("$baseClause AND ${MediaStore.MediaColumns.DATA} LIKE ?", arrayOf("%/$subPath/%"))
+        @Suppress("DEPRECATION")
+        val rootPrefix = if (volumeId == "primary") {
+          Environment.getExternalStorageDirectory().absolutePath.trimEnd('/')
+        } else {
+          "/storage/$volumeId"
+        }
+        val targetPrefix = if (subPath.isEmpty()) "$rootPrefix/" else "$rootPrefix/$subPath/"
+        val (likeOp, likeArg) = if (hasLikeWildcards(targetPrefix)) {
+          Pair("LIKE ? ESCAPE '\\'", "${escapeLikePattern(targetPrefix)}%")
+        } else {
+          Pair("LIKE ?", "$targetPrefix%")
+        }
+        return Pair("$baseClause AND ${MediaStore.MediaColumns.DATA} $likeOp", arrayOf(likeArg))
       }
     }
     return Pair("$baseClause AND ${MediaStore.Images.Media.BUCKET_ID} = ?", arrayOf(folderId))
@@ -325,6 +374,7 @@ class FlickTrashModule : Module() {
       MediaStore.Files.FileColumns._ID,
       MediaStore.Files.FileColumns.MEDIA_TYPE
     )
+    val mediaClause = buildMediaFilterClause("all")
 
     val sqlChunkSize = 200
     var i = 0
@@ -332,26 +382,30 @@ class FlickTrashModule : Module() {
       val end = minOf(i + sqlChunkSize, validNumericStrings.size)
       val chunk = validNumericStrings.subList(i, end)
       val placeholders = chunk.joinToString(",") { "?" }
-      context.contentResolver.query(
-        externalFilesUri(),
-        projection,
-        "${MediaStore.Files.FileColumns._ID} IN ($placeholders)",
-        chunk.toTypedArray(),
-        null
-      )?.use { cursor ->
-        val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-        val typeIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
-        while (cursor.moveToNext()) {
-          val idLong = cursor.getLong(idIdx)
-          val mediaType = cursor.getInt(typeIdx)
-          val baseUri = when (mediaType) {
-            MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-            MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-            else -> externalFilesUri()
+      try {
+        context.contentResolver.query(
+          externalFilesUri(),
+          projection,
+          "$mediaClause AND ${MediaStore.Files.FileColumns._ID} IN ($placeholders)",
+          chunk.toTypedArray(),
+          null
+        )?.use { cursor ->
+          val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+          val typeIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.MEDIA_TYPE)
+          while (cursor.moveToNext()) {
+            val idLong = cursor.getLong(idIdx)
+            val mediaType = cursor.getInt(typeIdx)
+            val baseUri = when (mediaType) {
+              MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+              MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+              MediaStore.Files.FileColumns.MEDIA_TYPE_AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+              else -> externalFilesUri()
+            }
+            resolvedMap[idLong.toString()] = ContentUris.withAppendedId(baseUri, idLong)
           }
-          resolvedMap[idLong.toString()] = ContentUris.withAppendedId(baseUri, idLong)
         }
+      } catch (_: SecurityException) {
+        break
       }
       i = end
     }
@@ -383,48 +437,52 @@ class FlickTrashModule : Module() {
     val selection = buildMediaFilterClause(mediaFilter)
     val folders = HashMap<String, FolderAccumulator>()
 
-    context.contentResolver.query(
-      externalFilesUri(),
-      projection,
-      selection,
-      null,
-      "${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} ASC"
-    )?.use { cursor ->
-      val bucketIdIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
-      val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
-      val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
-      val pathIdx = cursor.getColumnIndex(pathCol)
+    try {
+      context.contentResolver.query(
+        externalFilesUri(),
+        projection,
+        selection,
+        null,
+        "${MediaStore.Images.Media.BUCKET_DISPLAY_NAME} ASC"
+      )?.use { cursor ->
+        val bucketIdIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
+        val nameIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+        val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+        val pathIdx = cursor.getColumnIndex(pathCol)
 
-      while (cursor.moveToNext()) {
-        val bucketId = if (bucketIdIdx >= 0) cursor.getString(bucketIdIdx) else null
-        if (bucketId.isNullOrBlank()) continue
-        val rawTitle = if (nameIdx >= 0) cursor.getString(nameIdx) else null
-        val title = rawTitle?.takeIf { it.isNotBlank() } ?: "Root Storage"
-        val mediaType = if (typeIdx >= 0) cursor.getInt(typeIdx) else 0
+        while (cursor.moveToNext()) {
+          val bucketId = if (bucketIdIdx >= 0) cursor.getString(bucketIdIdx) else null
+          if (bucketId.isNullOrBlank()) continue
+          val rawTitle = if (nameIdx >= 0) cursor.getString(nameIdx) else null
+          val title = rawTitle?.takeIf { it.isNotBlank() } ?: "Root Storage"
+          val mediaType = if (typeIdx >= 0) cursor.getInt(typeIdx) else 0
 
-        val relPath = if (pathIdx >= 0) {
-          val rawPath = cursor.getString(pathIdx).orEmpty()
-          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            rawPath.trimEnd('/')
+          val relPath = if (pathIdx >= 0) {
+            val rawPath = cursor.getString(pathIdx).orEmpty()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+              rawPath.trimEnd('/')
+            } else {
+              File(rawPath).parent?.substringAfter("/0/")?.trim('/') ?: ""
+            }
           } else {
-            File(rawPath).parent?.substringAfter("/0/")?.trim('/') ?: ""
+            ""
           }
-        } else {
-          ""
-        }
 
-        val acc = folders.getOrPut(bucketId) {
-          FolderAccumulator(id = bucketId, title = title, relativePath = relPath)
-        }
-        if (acc.relativePath.isEmpty() && relPath.isNotEmpty()) {
-          acc.relativePath = relPath
-        }
-        if (mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) {
-          acc.videoCount++
-        } else {
-          acc.photoCount++
+          val acc = folders.getOrPut(bucketId) {
+            FolderAccumulator(id = bucketId, title = title, relativePath = relPath)
+          }
+          if (acc.relativePath.isEmpty() && relPath.isNotEmpty()) {
+            acc.relativePath = relPath
+          }
+          if (mediaType == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) {
+            acc.videoCount++
+          } else {
+            acc.photoCount++
+          }
         }
       }
+    } catch (_: SecurityException) {
+      return emptyList()
     }
 
     return folders.values
@@ -455,40 +513,48 @@ class FlickTrashModule : Module() {
       docId == "home" -> Pair("primary", "Documents")
       docId.contains(':') -> {
         val idx = docId.indexOf(':')
-        val vol = docId.substring(0, idx)
+        val vol = docId.substring(0, idx).ifBlank { "primary" }
         val sub = docId.substring(idx + 1).trim('/')
         Pair(vol, sub)
       }
       else -> Pair("primary", docId.trim('/'))
     }
 
-    val folderId = if (subPath.isEmpty()) "all" else "tree:$volumeId:$subPath"
-    val title = if (subPath.isEmpty()) {
-      "Internal Storage"
-    } else {
-      subPath.substringAfterLast('/')
+    val folderId = if (subPath.isEmpty() && volumeId == "primary") "all" else "tree:$volumeId:$subPath"
+    val title = when {
+      subPath.isNotEmpty() -> subPath.substringAfterLast('/')
+      volumeId == "primary" -> "Internal Storage"
+      else -> "Storage ($volumeId)"
     }
-    val relativePath = if (subPath.isEmpty()) "All device storage" else subPath
+    val relativePath = when {
+      subPath.isNotEmpty() -> subPath
+      volumeId == "primary" -> "All device storage"
+      else -> "Volume $volumeId"
+    }
 
     val (selection, selectionArgs) = buildFolderFilterClause(folderId, mediaFilter)
     var photoCount = 0
     var videoCount = 0
-    context.contentResolver.query(
-      externalFilesUri(),
-      arrayOf(MediaStore.Files.FileColumns.MEDIA_TYPE),
-      selection,
-      selectionArgs,
-      null
-    )?.use { cursor ->
-      val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
-      while (cursor.moveToNext()) {
-        val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else 0
-        if (type == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) {
-          videoCount++
-        } else {
-          photoCount++
+    try {
+      context.contentResolver.query(
+        externalFilesUri(),
+        arrayOf(MediaStore.Files.FileColumns.MEDIA_TYPE),
+        selection,
+        selectionArgs,
+        null
+      )?.use { cursor ->
+        val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+        while (cursor.moveToNext()) {
+          val type = if (typeIdx >= 0) cursor.getInt(typeIdx) else 0
+          if (type == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO) {
+            videoCount++
+          } else {
+            photoCount++
+          }
         }
       }
+    } catch (_: SecurityException) {
+      // Return zero counts cleanly if storage access was revoked
     }
 
     return Bundle().apply {
@@ -548,64 +614,93 @@ class FlickTrashModule : Module() {
     var lastId = afterId
     var hasNextPage = false
 
-    context.contentResolver.query(
-      externalFilesUri(),
-      projection,
-      selection,
-      selectionArgs,
-      orderSql
-    )?.use { cursor ->
-      remainingCount = cursor.count
-      val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
-      val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
-      val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
-      val widthIdx = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH)
-      val heightIdx = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
-      val takenIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
-      val modifiedIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
-      val durationIdx = cursor.getColumnIndex(MediaStore.Video.VideoColumns.DURATION)
-      val bucketIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
-
-      var read = 0
-      while (read < limit && cursor.moveToNext()) {
-        val idLong = cursor.getLong(idIdx)
-        val mediaTypeInt = if (typeIdx >= 0) cursor.getInt(typeIdx) else 0
-        val isVideo = mediaTypeInt == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
-        val baseUri = if (isVideo) {
-          MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-        } else {
-          MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-        }
-        val uri = ContentUris.withAppendedId(baseUri, idLong).toString()
-
-        val takenMs = if (takenIdx >= 0) cursor.getLong(takenIdx) else 0L
-        val dateModifiedSec = if (modifiedIdx >= 0) cursor.getLong(modifiedIdx).coerceAtLeast(0L) else 0L
-        val modifiedMs = dateModifiedSec * 1000L
-        val creationTime = if (takenMs > 0L) takenMs else modifiedMs
-        val durationSec = if (isVideo && durationIdx >= 0) {
-          cursor.getLong(durationIdx).coerceAtLeast(0L) / 1000.0
-        } else {
-          0.0
-        }
-
-        assets.add(
-          Bundle().apply {
-            putString("id", idLong.toString())
-            putString("uri", uri)
-            putString("filename", (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: "MEDIA_$idLong")
-            putInt("width", if (widthIdx >= 0) cursor.getInt(widthIdx) else 0)
-            putInt("height", if (heightIdx >= 0) cursor.getInt(heightIdx) else 0)
-            putDouble("creationTime", creationTime.toDouble())
-            putString("mediaType", if (isVideo) "video" else "photo")
-            putDouble("duration", durationSec)
-            putString("albumId", if (bucketIdx >= 0) cursor.getString(bucketIdx) ?: "" else "")
+    try {
+      val resultCursor = if (hasCursor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val queryArgs = Bundle().apply {
+          putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+          if (selectionArgs != null) {
+            putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
           }
+          putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, orderSql)
+          putInt(ContentResolver.QUERY_ARG_LIMIT, limit + 1)
+        }
+        context.contentResolver.query(externalFilesUri(), projection, queryArgs, null)
+      } else {
+        context.contentResolver.query(
+          externalFilesUri(),
+          projection,
+          selection,
+          selectionArgs,
+          orderSql
         )
-        lastDateSec = dateModifiedSec
-        lastId = idLong
-        read++
       }
-      hasNextPage = read < remainingCount
+
+      resultCursor?.use { cursor ->
+        remainingCount = if (hasCursor) 0 else cursor.count
+        val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+        val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+        val typeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MEDIA_TYPE)
+        val widthIdx = cursor.getColumnIndex(MediaStore.MediaColumns.WIDTH)
+        val heightIdx = cursor.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+        val takenIdx = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+        val modifiedIdx = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+        val durationIdx = cursor.getColumnIndex(MediaStore.Video.VideoColumns.DURATION)
+        val bucketIdx = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_ID)
+
+        var read = 0
+        while (read < limit && cursor.moveToNext()) {
+          val idLong = cursor.getLong(idIdx)
+          val mediaTypeInt = if (typeIdx >= 0) cursor.getInt(typeIdx) else 0
+          val isVideo = mediaTypeInt == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+          val baseUri = if (isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+          } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+          }
+          val uri = ContentUris.withAppendedId(baseUri, idLong).toString()
+
+          val takenMs = if (takenIdx >= 0) cursor.getLong(takenIdx) else 0L
+          val dateModifiedSec = if (modifiedIdx >= 0) cursor.getLong(modifiedIdx).coerceAtLeast(0L) else 0L
+          val modifiedMs = dateModifiedSec * 1000L
+          val creationTime = if (takenMs > 0L) takenMs else modifiedMs
+          val durationSec = if (isVideo && durationIdx >= 0) {
+            cursor.getLong(durationIdx).coerceAtLeast(0L) / 1000.0
+          } else {
+            0.0
+          }
+
+          assets.add(
+            Bundle().apply {
+              putString("id", idLong.toString())
+              putString("uri", uri)
+              putString("filename", (if (nameIdx >= 0) cursor.getString(nameIdx) else null) ?: "MEDIA_$idLong")
+              putInt("width", if (widthIdx >= 0) cursor.getInt(widthIdx) else 0)
+              putInt("height", if (heightIdx >= 0) cursor.getInt(heightIdx) else 0)
+              putDouble("creationTime", creationTime.toDouble())
+              putString("mediaType", if (isVideo) "video" else "photo")
+              putDouble("duration", durationSec)
+              putString("albumId", if (bucketIdx >= 0) cursor.getString(bucketIdx) ?: "" else "")
+            }
+          )
+          lastDateSec = dateModifiedSec
+          lastId = idLong
+          read++
+        }
+        if (hasCursor) {
+          hasNextPage = read == limit && cursor.moveToNext()
+          remainingCount = read + if (hasNextPage) 1 else 0
+        } else {
+          hasNextPage = read < remainingCount
+        }
+      }
+    } catch (_: SecurityException) {
+      return Bundle().apply {
+        putParcelableArrayList("assets", ArrayList())
+        putInt("totalCount", 0)
+        putBoolean("hasNextPage", false)
+        putDouble("lastDateSec", afterDateSec.toDouble())
+        putDouble("lastId", afterId.toDouble())
+      }
     }
 
     return Bundle().apply {
