@@ -1,14 +1,15 @@
 # Flick
 
-Fast, local-first photo and video cleaner for Android. Browse or choose any device folder, swipe left to send items immediately to Android Recycle Bin, swipe right to keep, and mark completed folders as Done.
+Fast, local-first photo and video cleaner for Android. Browse or pick any device folder, swipe left to queue unwanted items into your **Trash Bucket**, swipe right to keep, rescue any item from the bucket anytime, and move batches safely into Android's system Recycle Bin.
 
 ## Features
 
-- **Folder browser first** — lists all photo & video folders on your device with path breakdown, search, `0`-item visibility, **Set Done** tracking, and **Browse Phone Folder...** (`ACTION_OPEN_DOCUMENT_TREE`).
-- **Instant Android Recycle Bin** — left swipe calls Android's `MediaStore.createTrashRequest` (API 30+), moving photos and videos straight into the system Recycle Bin for 30 days. Flick has no permanent-delete or in-app restore command — restore or empty permanently from your device Recycle Bin.
-- **Optional zero-popup swipe trash** — on Android 12+, granting optional *Manage Media* access in **Settings** lets left swipes send items to Recycle Bin without per-item OS prompts.
-- **Photos & Videos** — supports `Photos & Videos`, `Photos Only`, and `Videos Only` filters with native video frame previews and playback handoff.
-- **Offline & private** — zero network requests, zero analytics, and blocked camera, microphone, audio, and location permissions.
+- **Folder browser first** — lists all photo & video folders on your device with path breakdown, search, pull-to-refresh, `0`-item visibility, **Set Done** tracking, **Review Again** for previously kept items, and **Browse Phone Folder...** (`ACTION_OPEN_DOCUMENT_TREE`).
+- **Persistent Trash Bucket & Safe Rescue** — left swipe queues photos and videos into a persistent Bucket across folders and app restarts without interrupting every swipe. Open **Trash Bucket** to tap any item back to your deck, **Rescue All**, or confirm **Move to Recycle Bin**.
+- **System Recycle Bin only** — committing your Bucket calls Android's `MediaStore.createTrashRequest` (API 30+), moving items to Android Recycle Bin for 30 days. Flick never performs permanent deletion (`createDeleteRequest` / `delete`).
+- **Optional zero-popup Recycle Bin move** — on Android 12+, granting optional *Manage Media* access in **Settings** lets **Move to Recycle Bin** commit your queued Bucket without per-chunk OS confirmation prompts.
+- **Photos & Videos + Limited Access** — supports `Photos & Videos`, `Photos Only`, and `Videos Only` filters, native video playback handoff, and Android 14+ **Manage Selected Photos** picker.
+- **Offline & private** — zero network requests, zero analytics, `allowBackup: false`, `SYSTEM_ALERT_WINDOW` stripped from release builds, and blocked camera, microphone, audio, and location permissions.
 
 ## Quick Start
 
