@@ -20,13 +20,19 @@ npm test         # Run unit, config & 10k-scale performance tests
 npm run verify   # Typecheck + tests + Metro web bundle check
 ```
 
-## Auto-Updating APK on `main` (GitHub Actions)
+## CI & Tag-Based APK Releases (GitHub Actions)
 
-Every push to `main` runs CI verification (`verify`) and builds a signed `flick-android.apk` ([android-apk.yml](.github/workflows/android-apk.yml)) with an auto-incrementing `versionCode` (`github.run_number`), publishing it to your repository's **`latest` Release**:
+- **CI ([ci.yml](.github/workflows/ci.yml)):** Runs typecheck, tests, and bundle verification on every push/PR to `main` (no APK release).
+- **APK Release ([release-apk.yml](.github/workflows/release-apk.yml)):** Triggers when you push a `v*` tag (e.g. `v1.0.0`, `v1.0.1`) or run manually, building a signed `flick-android.apk` with strictly increasing `versionCode` and publishing it to the GitHub Release:
 
 `https://github.com/<USER>/<REPO>/releases/latest/download/flick-android.apk`
 
-Because every build uses the same signing keystore and a strictly higher `versionCode`, downloading and installing `flick-android.apk` on your phone **overwrites the existing app cleanly and keeps your saved photo triage progress**.
+Because every release uses the same signing keystore and a strictly higher `versionCode`, downloading and installing `flick-android.apk` on your phone **overwrites the existing app cleanly and keeps your saved photo triage progress**.
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
 
 ### One-Time Keystore Secret Setup
 
