@@ -139,6 +139,46 @@ export function restoreCancelledTrash(
   };
 }
 
+export function toggleDoneFolderId(
+  doneFolderIds: string[],
+  folderId: string,
+): string[] {
+  if (!folderId || folderId === 'all') return doneFolderIds;
+  return doneFolderIds.includes(folderId)
+    ? doneFolderIds.filter((id) => id !== folderId)
+    : [...doneFolderIds, folderId];
+}
+
+/**
+ * Preserves previously seen folders with 0 remaining items when MediaStore drops
+ * empty buckets after all files in a folder are moved to Recycle Bin.
+ */
+export function mergeScopesPreservingZero(
+  previousScopes: ScopeOption[],
+  freshScopes: ScopeOption[],
+  activeScopeId?: string,
+): ScopeOption[] {
+  const freshIds = new Set(freshScopes.map((s) => s.id));
+  const preservedZero: ScopeOption[] = [];
+
+  for (let i = 0; i < previousScopes.length; i++) {
+    const prev = previousScopes[i];
+    if (prev.id === 'all' || freshIds.has(prev.id)) continue;
+    if (prev.id === activeScopeId || prev.count === 0 || prev.count > 0) {
+      preservedZero.push({
+        ...prev,
+        count: 0,
+        photoCount: 0,
+        videoCount: 0,
+      });
+    }
+  }
+
+  return preservedZero.length === 0
+    ? freshScopes
+    : [...freshScopes, ...preservedZero];
+}
+
 export function formatFolderCounter(reviewedCount: number, totalCount: number): string {
   if (totalCount <= 0) return '0 ITEMS';
   const current = Math.min(reviewedCount + 1, totalCount);
