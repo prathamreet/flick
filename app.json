@@ -17,6 +17,7 @@
     "android": {
       "package": "com.flick.gallerycleaner",
       "versionCode": 1,
+      "allowBackup": false,
       "adaptiveIcon": {
         "backgroundColor": "#141413",
         "foregroundImage": "./assets/android-icon-foreground.png",
