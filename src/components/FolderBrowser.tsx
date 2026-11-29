@@ -18,10 +18,16 @@ interface FolderBrowserProps {
   canBrowseSystemFolder: boolean;
   scopes: ScopeOption[];
   selectedScopeId: string;
+  doneFolderIds?: ReadonlySet<string>;
   onSelectFolder: (scope: ScopeOption) => void;
+  onToggleFolderDone: (folderId: string) => void;
   onBrowseSystemFolder: () => void;
   onOpenSettings: () => void;
 }
+
+type FolderListItem =
+  | { kind: 'header'; key: string; title: string }
+  | { kind: 'folder'; key: string; scope: ScopeOption; isDone: boolean };
 
 function formatBreakdown(scope: ScopeOption): string {
   const parts: string[] = [];
@@ -34,6 +40,9 @@ function formatBreakdown(scope: ScopeOption): string {
   if (parts.length > 0 && scope.relativePath) {
     return `${scope.relativePath} · ${parts.join(' · ')}`;
   }
+  if (scope.relativePath && scope.count === 0) {
+    return `${scope.relativePath} · Empty`;
+  }
   if (scope.relativePath) return scope.relativePath;
   if (parts.length > 0) return parts.join(' · ');
   return `${scope.count.toLocaleString()} items`;
@@ -45,21 +54,49 @@ export function FolderBrowser({
   canBrowseSystemFolder,
   scopes,
   selectedScopeId,
+  doneFolderIds,
   onSelectFolder,
+  onToggleFolderDone,
   onBrowseSystemFolder,
   onOpenSettings,
 }: FolderBrowserProps) {
   const [query, setQuery] = useState('');
 
-  const filteredScopes = useMemo(() => {
+  const listItems = useMemo<FolderListItem[]>(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return scopes;
-    return scopes.filter(
-      (s) =>
-        s.title.toLowerCase().includes(q) ||
-        (s.relativePath && s.relativePath.toLowerCase().includes(q)),
-    );
-  }, [query, scopes]);
+    const filtered = !q
+      ? scopes
+      : scopes.filter(
+          (s) =>
+            s.title.toLowerCase().includes(q) ||
+            (s.relativePath && s.relativePath.toLowerCase().includes(q)),
+        );
+
+    const activeItems: FolderListItem[] = [];
+    const doneItems: FolderListItem[] = [];
+
+    for (const scope of filtered) {
+      const isDone = scope.id !== 'all' && Boolean(doneFolderIds?.has(scope.id));
+      const entry: FolderListItem = {
+        kind: 'folder',
+        key: scope.id,
+        scope,
+        isDone,
+      };
+      if (isDone) {
+        doneItems.push(entry);
+      } else {
+        activeItems.push(entry);
+      }
+    }
+
+    if (doneItems.length === 0) return activeItems;
+    return [
+      ...activeItems,
+      { kind: 'header', key: '__done_header__', title: `Done (${doneItems.length})` },
+      ...doneItems,
+    ];
+  }, [doneFolderIds, query, scopes]);
 
   return (
     <View style={styles.container}>
@@ -169,8 +206,8 @@ export function FolderBrowser({
       </View>
 
       <FlatList
-        data={filteredScopes}
-        keyExtractor={(item) => item.id}
+        data={listItems}
+        keyExtractor={(item) => item.key}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.listContent}
         ListEmptyComponent={
@@ -183,11 +220,20 @@ export function FolderBrowser({
           </View>
         }
         renderItem={({ item }) => {
-          const isCurrent = item.id === selectedScopeId;
-          const isAll = item.id === 'all';
+          if (item.kind === 'header') {
+            return (
+              <Text style={[styles.sectionLabel, { color: palette.inkMuted }]}>
+                {item.title}
+              </Text>
+            );
+          }
+
+          const { scope, isDone } = item;
+          const isCurrent = scope.id === selectedScopeId;
+          const isAll = scope.id === 'all';
+
           return (
-            <Pressable
-              onPress={() => onSelectFolder(item)}
+            <View
               style={[
                 styles.folderRow,
                 {
@@ -195,50 +241,78 @@ export function FolderBrowser({
                     ? palette.surfaceTonal
                     : palette.surfaceElevated,
                   borderColor: isCurrent ? palette.accent : palette.outline,
+                  opacity: isDone ? 0.78 : 1,
                 },
               ]}
-              accessibilityRole="button"
-              accessibilityLabel={`Open ${item.title}, ${item.count} items`}
             >
-              <View
-                style={[
-                  styles.folderIcon,
-                  { backgroundColor: palette.surfaceTonal },
-                ]}
+              <Pressable
+                onPress={() => onSelectFolder(scope)}
+                style={styles.folderOpenArea}
+                accessibilityRole="button"
+                accessibilityLabel={`Open ${scope.title}, ${scope.count} items`}
               >
-                <Ionicons
-                  name={isAll ? 'images-outline' : 'folder-outline'}
-                  size={20}
-                  color={palette.ink}
-                />
-              </View>
-
-              <View style={styles.folderTextCol}>
-                <Text
-                  numberOfLines={1}
-                  style={[styles.folderTitle, { color: palette.ink }]}
+                <View
+                  style={[
+                    styles.folderIcon,
+                    { backgroundColor: palette.surfaceTonal },
+                  ]}
                 >
-                  {item.title}
-                </Text>
-                <Text
-                  numberOfLines={1}
-                  style={[styles.folderMeta, { color: palette.inkMuted }]}
-                >
-                  {formatBreakdown(item)}
-                </Text>
-              </View>
+                  <Ionicons
+                    name={isAll ? 'images-outline' : 'folder-outline'}
+                    size={20}
+                    color={isDone ? palette.onKeep : palette.ink}
+                  />
+                </View>
 
-              <View style={styles.folderRight}>
+                <View style={styles.folderTextCol}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.folderTitle, { color: palette.ink }]}
+                  >
+                    {scope.title}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.folderMeta, { color: palette.inkMuted }]}
+                  >
+                    {formatBreakdown(scope)}
+                  </Text>
+                </View>
+
                 <Text style={[styles.folderCount, { color: palette.ink }]}>
-                  {item.count.toLocaleString()}
+                  {scope.count.toLocaleString()}
                 </Text>
                 <Ionicons
                   name="chevron-forward"
                   size={16}
                   color={palette.inkMuted}
                 />
-              </View>
-            </Pressable>
+              </Pressable>
+
+              {!isAll ? (
+                <Pressable
+                  onPress={() => onToggleFolderDone(scope.id)}
+                  style={[
+                    styles.doneToggleBtn,
+                    {
+                      borderLeftColor: palette.outline,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isDone
+                      ? `Unmark ${scope.title} as done`
+                      : `Mark ${scope.title} as done`
+                  }
+                >
+                  <Ionicons
+                    name={isDone ? 'checkmark-circle' : 'checkmark-circle-outline'}
+                    size={22}
+                    color={isDone ? palette.onKeep : palette.inkMuted}
+                  />
+                </Pressable>
+              ) : null}
+            </View>
           );
         }}
       />
@@ -339,10 +413,25 @@ const styles = StyleSheet.create({
     gap: SPACING.sm,
     paddingBottom: SPACING.lg,
   },
+  sectionLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
+    marginTop: SPACING.sm,
+    marginBottom: 2,
+  },
   folderRow: {
     minHeight: 62,
     borderRadius: RADII.md,
     borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    overflow: 'hidden',
+  },
+  folderOpenArea: {
+    flex: 1,
+    minHeight: 62,
     paddingHorizontal: SPACING.md,
     paddingVertical: SPACING.sm,
     flexDirection: 'row',
@@ -368,16 +457,18 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontVariant: ['tabular-nums'],
   },
-  folderRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    flexShrink: 0,
-  },
   folderCount: {
     fontSize: 14,
     fontWeight: '600',
     fontVariant: ['tabular-nums'],
+    flexShrink: 0,
+  },
+  doneToggleBtn: {
+    width: TOUCH_MIN,
+    alignSelf: 'stretch',
+    borderLeftWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   emptyWrap: {
     paddingVertical: SPACING.xl,
