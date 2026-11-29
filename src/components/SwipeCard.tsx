@@ -1,3 +1,4 @@
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
 import React, {
   forwardRef,
@@ -20,6 +21,7 @@ import {
 import { ContactSheetPalette, RADII, SPACING } from '../theme';
 import {
   formatDimensions,
+  formatDuration,
   formatPhotoDate,
   PhotoAsset,
   TriageAction,
@@ -32,9 +34,9 @@ export interface SwipeCardHandle {
 interface SwipeCardProps {
   asset: PhotoAsset;
   nextAsset?: PhotoAsset;
-  frameTag: string;
   palette: ContactSheetPalette;
   onSwipe: (action: TriageAction) => void;
+  onPlayVideo?: (asset: PhotoAsset) => void;
 }
 
 const SWIPE_THRESHOLD = 105;
@@ -42,7 +44,7 @@ const VELOCITY_THRESHOLD = 0.6;
 
 export const SwipeCard = React.memo(
   forwardRef<SwipeCardHandle, SwipeCardProps>(
-    ({ asset, nextAsset, frameTag, palette, onSwipe }, ref) => {
+    ({ asset, nextAsset, palette, onSwipe, onPlayVideo }, ref) => {
       const { width: screenWidth } = useWindowDimensions();
       const flyDistanceRef = useRef(Math.max(screenWidth * 1.25, 480));
       flyDistanceRef.current = Math.max(screenWidth * 1.25, 480);
@@ -160,7 +162,7 @@ export const SwipeCard = React.memo(
         extrapolate: 'clamp',
       });
 
-      const tossOpacity = pan.x.interpolate({
+      const trashOpacity = pan.x.interpolate({
         inputRange: [-120, -20, 0],
         outputRange: [1, 0, 0],
         extrapolate: 'clamp',
@@ -186,6 +188,10 @@ export const SwipeCard = React.memo(
         () => formatPhotoDate(asset.creationTime),
         [asset.creationTime],
       );
+      const durationLabel = useMemo(
+        () => (asset.mediaType === 'video' ? formatDuration(asset.duration) : ''),
+        [asset.duration, asset.mediaType],
+      );
       const assetSource = useMemo(
         () => (typeof asset.uri === 'string' ? { uri: asset.uri } : asset.uri),
         [asset.uri],
@@ -199,6 +205,8 @@ export const SwipeCard = React.memo(
             : undefined,
         [nextAsset],
       );
+
+      const isVideo = asset.mediaType === 'video';
 
       return (
         <View style={styles.stackContainer}>
@@ -256,7 +264,7 @@ export const SwipeCard = React.memo(
               style={[styles.photoFrame, { backgroundColor: palette.background }]}
               onPress={() => setContainMode((prev) => !prev)}
               accessibilityRole="imagebutton"
-              accessibilityLabel={`Photo ${asset.filename}. Tap to toggle full frame or fill.`}
+              accessibilityLabel={`${isVideo ? 'Video' : 'Photo'} ${asset.filename}. Tap to toggle fit.`}
             >
               <Image
                 source={assetSource}
@@ -268,21 +276,32 @@ export const SwipeCard = React.memo(
                 transition={reduceMotionRef.current ? 0 : 90}
               />
 
-              <View
-                style={[
-                  styles.frameBadge,
-                  { backgroundColor: palette.frameBadgeBg },
-                ]}
-              >
-                <Text
+              {isVideo ? (
+                <Pressable
+                  onPress={() => onPlayVideo?.(asset)}
+                  hitSlop={8}
                   style={[
-                    styles.frameBadgeText,
-                    { color: palette.frameBadgeInk },
+                    styles.mediaBadge,
+                    { backgroundColor: palette.frameBadgeBg },
                   ]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Play video in system player"
                 >
-                  {frameTag}
-                </Text>
-              </View>
+                  <Ionicons
+                    name="play"
+                    size={12}
+                    color={palette.frameBadgeInk}
+                  />
+                  <Text
+                    style={[
+                      styles.mediaBadgeText,
+                      { color: palette.frameBadgeInk },
+                    ]}
+                  >
+                    {durationLabel ? `VIDEO · ${durationLabel}` : 'VIDEO'}
+                  </Text>
+                </Pressable>
+              ) : null}
 
               <Animated.View
                 pointerEvents="none"
@@ -292,12 +311,12 @@ export const SwipeCard = React.memo(
                   {
                     borderColor: palette.toss,
                     backgroundColor: palette.tossContainer,
-                    opacity: tossOpacity,
+                    opacity: trashOpacity,
                   },
                 ]}
               >
                 <Text style={[styles.stampText, { color: palette.onToss }]}>
-                  TOSS
+                  TRASH
                 </Text>
               </Animated.View>
 
@@ -373,16 +392,19 @@ const styles = StyleSheet.create({
     width: '100%',
     height: '100%',
   },
-  frameBadge: {
+  mediaBadge: {
     position: 'absolute',
     top: SPACING.md,
     left: SPACING.md,
     paddingHorizontal: SPACING.sm,
     paddingVertical: SPACING.xs,
     borderRadius: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
-  frameBadgeText: {
-    fontSize: 12,
+  mediaBadgeText: {
+    fontSize: 11,
     fontWeight: '700',
     letterSpacing: 0.6,
     fontVariant: ['tabular-nums'],
