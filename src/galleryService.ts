@@ -12,13 +12,12 @@ import {
 const LEGACY_STORAGE_KEY = 'flick_triage_progress_v1';
 const META_STORAGE_KEY = 'flick_meta_v1';
 const ARCHIVED_STORAGE_KEY = 'flick_archived_kept_v1';
-const DELETE_CHUNK_SIZE = 50;
 const FETCH_PAGE_SIZE = 250;
 
 export interface SessionMeta {
   sessionKeptIds: string[];
   totalKeptCount: number;
-  totalDeletedCount: number;
+  totalTrashedCount: number;
   batchSize: number;
   sortOrder: SortOrder;
   themePreference: ThemePreference;
@@ -31,7 +30,7 @@ export interface PersistedProgress extends SessionMeta {
 const DEFAULT_META: SessionMeta = {
   sessionKeptIds: [],
   totalKeptCount: 0,
-  totalDeletedCount: 0,
+  totalTrashedCount: 0,
   batchSize: DEFAULT_BATCH_SIZE,
   sortOrder: 'newest',
   themePreference: 'system',
@@ -47,7 +46,7 @@ export async function loadProgress(): Promise<PersistedProgress> {
     const archivedStr = archivedRaw[1];
 
     if (metaStr || archivedStr) {
-      const parsedMeta = metaStr ? (JSON.parse(metaStr) as Partial<SessionMeta>) : {};
+      const parsedMeta = metaStr ? (JSON.parse(metaStr) as Partial<SessionMeta & { totalDeletedCount?: number }>) : {};
       const parsedArchived = archivedStr ? (JSON.parse(archivedStr) as unknown) : [];
       const pref = parsedMeta.themePreference;
       return {
@@ -61,8 +60,10 @@ export async function loadProgress(): Promise<PersistedProgress> {
           typeof parsedMeta.totalKeptCount === 'number'
             ? parsedMeta.totalKeptCount
             : 0,
-        totalDeletedCount:
-          typeof parsedMeta.totalDeletedCount === 'number'
+        totalTrashedCount:
+          typeof parsedMeta.totalTrashedCount === 'number'
+            ? parsedMeta.totalTrashedCount
+            : typeof parsedMeta.totalDeletedCount === 'number'
             ? parsedMeta.totalDeletedCount
             : 0,
         batchSize:
@@ -78,7 +79,7 @@ export async function loadProgress(): Promise<PersistedProgress> {
     const legacyRaw = await AsyncStorage.getItem(LEGACY_STORAGE_KEY);
     if (!legacyRaw) return { ...DEFAULT_META, archivedKeptIds: [] };
     const legacy = JSON.parse(legacyRaw) as Partial<
-      SessionMeta & { keptIds?: string[] }
+      SessionMeta & { keptIds?: string[]; totalDeletedCount?: number }
     >;
     const pref = legacy.themePreference;
     return {
@@ -86,8 +87,10 @@ export async function loadProgress(): Promise<PersistedProgress> {
       sessionKeptIds: [],
       totalKeptCount:
         typeof legacy.totalKeptCount === 'number' ? legacy.totalKeptCount : 0,
-      totalDeletedCount:
-        typeof legacy.totalDeletedCount === 'number'
+      totalTrashedCount:
+        typeof legacy.totalTrashedCount === 'number'
+          ? legacy.totalTrashedCount
+          : typeof legacy.totalDeletedCount === 'number'
           ? legacy.totalDeletedCount
           : 0,
       batchSize:
@@ -238,28 +241,23 @@ export async function fetchUntriagedPage(params: {
 }
 
 /**
- * Deletes confirmed assets in safe chunks so Android's MediaStore confirmation
- * sheet handles large batches cleanly without transaction limits.
+ * Sends a single asset to Android Recycle Bin / system Trash.
+ * On Android 11+ (API 30+) uses MediaStore.createTrashRequest via
+ * expo-media-library's deleteAssetsAsync — the system dialog on Android 12+
+ * says "Move to Trash". On demo/web mode it succeeds silently.
+ * Returns true if trashed, false if the user cancelled the system dialog.
  */
-export async function deleteAssetBatch(
-  assetIds: string[],
+export async function trashAsset(
+  assetId: string,
   isDemoMode: boolean,
-): Promise<{ deletedIds: string[]; cancelled: boolean }> {
-  if (assetIds.length === 0) return { deletedIds: [], cancelled: false };
-  if (isDemoMode || Platform.OS === 'web') {
-    return { deletedIds: assetIds, cancelled: false };
+): Promise<boolean> {
+  if (isDemoMode || Platform.OS === 'web') return true;
+  try {
+    const ok = await MediaLibrary.deleteAssetsAsync([assetId]);
+    return ok;
+  } catch {
+    return false;
   }
-
-  const deletedIds: string[] = [];
-  for (let i = 0; i < assetIds.length; i += DELETE_CHUNK_SIZE) {
-    const chunk = assetIds.slice(i, i + DELETE_CHUNK_SIZE);
-    const ok = await MediaLibrary.deleteAssetsAsync(chunk);
-    if (!ok) {
-      return { deletedIds, cancelled: deletedIds.length === 0 };
-    }
-    deletedIds.push(...chunk);
-  }
-  return { deletedIds, cancelled: false };
 }
 
 const DEMO_FRAMES: PhotoAsset[] = [
