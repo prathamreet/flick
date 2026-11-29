@@ -19,9 +19,11 @@ interface FolderBrowserProps {
   scopes: ScopeOption[];
   selectedScopeId: string;
   doneFolderIds?: ReadonlySet<string>;
+  bucketCount: number;
   onSelectFolder: (scope: ScopeOption) => void;
   onToggleFolderDone: (folderId: string) => void;
   onBrowseSystemFolder: () => void;
+  onOpenBucket: () => void;
   onOpenSettings: () => void;
 }
 
@@ -55,9 +57,11 @@ export function FolderBrowser({
   scopes,
   selectedScopeId,
   doneFolderIds,
+  bucketCount,
   onSelectFolder,
   onToggleFolderDone,
   onBrowseSystemFolder,
+  onOpenBucket,
   onOpenSettings,
 }: FolderBrowserProps) {
   const [query, setQuery] = useState('');
@@ -120,24 +124,54 @@ export function FolderBrowser({
           ) : null}
         </View>
 
-        <Pressable
-          onPress={onOpenSettings}
-          style={[
-            styles.iconButton,
-            {
-              backgroundColor: palette.surfaceTonal,
-              borderColor: palette.outline,
-            },
-          ]}
-          accessibilityRole="button"
-          accessibilityLabel="Open settings"
-        >
-          <Ionicons name="settings-outline" size={20} color={palette.ink} />
-        </Pressable>
+        <View style={styles.topActions}>
+          <Pressable
+            onPress={onOpenBucket}
+            style={[
+              styles.bucketBtn,
+              {
+                backgroundColor:
+                  bucketCount > 0 ? palette.tossContainer : palette.surfaceTonal,
+                borderColor: bucketCount > 0 ? palette.toss : palette.outline,
+              },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel={`Open trash bucket with ${bucketCount} items`}
+          >
+            <Ionicons
+              name="trash-outline"
+              size={18}
+              color={bucketCount > 0 ? palette.onToss : palette.inkMuted}
+            />
+            <Text
+              style={[
+                styles.bucketBtnText,
+                { color: bucketCount > 0 ? palette.onToss : palette.inkMuted },
+              ]}
+            >
+              {bucketCount > 0 ? bucketCount.toLocaleString() : 'Bin'}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={onOpenSettings}
+            style={[
+              styles.iconButton,
+              {
+                backgroundColor: palette.surfaceTonal,
+                borderColor: palette.outline,
+              },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel="Open settings"
+          >
+            <Ionicons name="settings-outline" size={20} color={palette.ink} />
+          </Pressable>
+        </View>
       </View>
 
       <Text style={[styles.subtitle, { color: palette.inkMuted }]}>
-        Choose a folder to clean. Left swipe moves photos & videos straight to your Android Recycle Bin.
+        Choose a folder to clean. Left swipe adds items to your Trash Bucket — tap the top Bin anytime to move all to Android Recycle Bin.
       </Text>
 
       {Platform.OS === 'android' && canBrowseSystemFolder ? (
@@ -354,6 +388,25 @@ const styles = StyleSheet.create({
     fontSize: 10,
     fontWeight: '700',
     letterSpacing: 0.8,
+  },
+  topActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: SPACING.sm,
+  },
+  bucketBtn: {
+    minHeight: TOUCH_MIN,
+    paddingHorizontal: SPACING.md,
+    borderRadius: RADII.pill,
+    borderWidth: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  bucketBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   iconButton: {
     width: TOUCH_MIN,
