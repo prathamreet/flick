@@ -44,35 +44,6 @@ jobs:
       - name: Verify Metro web bundle build
         run: npx expo export --platform web --output-dir dist
 
-  verify:
-    name: Typecheck, Tests & Bundle Check
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: TypeScript typecheck
-        run: npm run typecheck
-
-      - name: Unit, config & 10k perf tests
-        run: npm test
-
-      - name: Check Expo dependency alignment
-        run: npx expo install --check
-
-      - name: Verify Metro web bundle build
-        run: npx expo export --platform web --output-dir dist
-
   build-apk:
     name: Build & Publish Signed Android APK
     needs: verify
