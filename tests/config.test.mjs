@@ -1,0 +1,108 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
+const rootDir = path.resolve(import.meta.dirname, '..');
+
+test('app.json and app.config.js enforce minimal Android permissions and CI version overrides', () => {
+  const appJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'app.json'), 'utf8'));
+  const appConfigFn = require(path.join(rootDir, 'app.config.js'));
+
+  assert.equal(appJson.expo.android.package, 'com.flick.gallerycleaner');
+  assert.equal(appJson.expo.android.predictiveBackGestureEnabled, true);
+
+  for (const blocked of [
+    'android.permission.CAMERA',
+    'android.permission.RECORD_AUDIO',
+    'android.permission.ACCESS_FINE_LOCATION',
+    'android.permission.ACCESS_COARSE_LOCATION',
+    'android.permission.READ_MEDIA_VIDEO',
+    'android.permission.READ_MEDIA_AUDIO',
+  ]) {
+    assert.ok(
+      appJson.expo.android.blockedPermissions.includes(blocked),
+      `Expected ${blocked} to remain blocked`,
+    );
+  }
+
+  process.env.ANDROID_VERSION_CODE = '77';
+  process.env.ANDROID_VERSION_NAME = '1.0.77';
+  try {
+    const resolved = appConfigFn({ config: appJson.expo });
+    assert.equal(resolved.version, '1.0.77');
+    assert.equal(resolved.android.versionCode, 77);
+  } finally {
+    delete process.env.ANDROID_VERSION_CODE;
+    delete process.env.ANDROID_VERSION_NAME;
+  }
+});
+
+test('withReleaseSigning targets release buildType without altering debug signing', () => {
+  const pluginSrc = fs.readFileSync(
+    path.join(rootDir, 'plugins', 'withReleaseSigning.js'),
+    'utf8',
+  );
+  const sampleGradle = `android {
+    signingConfigs {
+        debug {
+            storeFile file('debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+    buildTypes {
+        debug {
+            signingConfig signingConfigs.debug
+        }
+        release {
+            signingConfig signingConfigs.debug
+            minifyEnabled true
+        }
+    }
+}`;
+
+  const withAppBuildGradle = (cfg, fn) => {
+    const mod = { modResults: { contents: sampleGradle } };
+    return fn(mod).modResults.contents;
+  };
+  assert.ok(pluginSrc.includes('withAppBuildGradle'));
+
+  const fn = new Function('require', 'module', 'exports', pluginSrc);
+  const mod = { exports: null };
+  fn(
+    (id) => (id === 'expo/config-plugins' ? { withAppBuildGradle } : require(id)),
+    mod,
+    {},
+  );
+  const out = mod.exports({});
+  assert.match(out, /debug\s*\{\s*signingConfig signingConfigs\.debug/);
+  assert.match(
+    out,
+    /release\s*\{\s*signingConfig System\.getenv\("RELEASE_STORE_FILE"\) \? signingConfigs\.release : signingConfigs\.debug/,
+  );
+});
+
+test('source files avoid bloated @expo/vector-icons barrel import', () => {
+  const srcFiles = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(ts|tsx)$/.test(entry.name)) srcFiles.push(full);
+    }
+  };
+  walk(path.join(rootDir, 'src'));
+
+  for (const file of srcFiles) {
+    const content = fs.readFileSync(file, 'utf8');
+    assert.equal(
+      /from\s+['"]@expo\/vector-icons['"]/.test(content),
+      false,
+      `${path.relative(rootDir, file)} should import @expo/vector-icons/Ionicons directly`,
+    );
+  }
+});
