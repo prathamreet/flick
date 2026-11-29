@@ -1,5 +1,5 @@
 export type SortOrder = 'newest' | 'oldest';
-export type TriageAction = 'keep' | 'delete';
+export type TriageAction = 'keep' | 'trash';
 
 export interface PhotoAsset {
   id: string;
@@ -27,12 +27,10 @@ export interface TriageState {
   batchNumber: number;
   batchReviewedCount: number;
   queue: PhotoAsset[];
-  markedForDelete: PhotoAsset[];
-  rescuedIds: string[]; // IDs rescued during review before commit
-  sessionKeptIds: string[]; // Kept IDs in current batch only (<= batchSize) for O(1) swipes
+  sessionKeptIds: string[];
   history: HistoryEntry[];
   totalKeptCount: number;
-  totalDeletedCount: number;
+  totalTrashedCount: number;
 }
 
 export const DEFAULT_BATCH_SIZE = 50;
@@ -40,7 +38,7 @@ export const BATCH_SIZE_OPTIONS = [25, 50, 100] as const;
 
 export function createInitialTriageState(
   totalKeptCount = 0,
-  totalDeletedCount = 0,
+  totalTrashedCount = 0,
   batchSize = DEFAULT_BATCH_SIZE,
 ): TriageState {
   return {
@@ -48,12 +46,10 @@ export function createInitialTriageState(
     batchNumber: 1,
     batchReviewedCount: 0,
     queue: [],
-    markedForDelete: [],
-    rescuedIds: [],
     sessionKeptIds: [],
     history: [],
     totalKeptCount,
-    totalDeletedCount,
+    totalTrashedCount,
   };
 }
 
@@ -82,13 +78,13 @@ export function swipeTopPhoto(state: TriageState, action: TriageAction): TriageS
   const top = state.queue[0];
   const rest = state.queue.slice(1);
 
-  if (action === 'delete') {
+  if (action === 'trash') {
     return {
       ...state,
       queue: rest,
-      markedForDelete: [...state.markedForDelete, top],
-      history: [...state.history, { asset: top, action: 'delete' }],
+      history: [...state.history, { asset: top, action: 'trash' }],
       batchReviewedCount: state.batchReviewedCount + 1,
+      totalTrashedCount: state.totalTrashedCount + 1,
     };
   }
 
@@ -107,14 +103,13 @@ export function undoLastSwipe(state: TriageState): TriageState {
   const last = state.history[state.history.length - 1];
   const nextHistory = state.history.slice(0, -1);
 
-  if (last.action === 'delete') {
+  if (last.action === 'trash') {
     return {
       ...state,
       queue: [last.asset, ...state.queue],
-      markedForDelete: state.markedForDelete.filter((a) => a.id !== last.asset.id),
-      rescuedIds: state.rescuedIds.filter((id) => id !== last.asset.id),
       history: nextHistory,
       batchReviewedCount: Math.max(0, state.batchReviewedCount - 1),
+      totalTrashedCount: Math.max(0, state.totalTrashedCount - 1),
     };
   }
 
@@ -133,74 +128,10 @@ export function undoLastSwipe(state: TriageState): TriageState {
   };
 }
 
-export function toggleRescueAsset(state: TriageState, assetId: string): TriageState {
-  const isRescued = state.rescuedIds.includes(assetId);
-  return {
-    ...state,
-    rescuedIds: isRescued
-      ? state.rescuedIds.filter((id) => id !== assetId)
-      : [...state.rescuedIds, assetId],
-  };
-}
-
-export function getPendingDeleteAssets(state: TriageState): PhotoAsset[] {
-  if (state.rescuedIds.length === 0) return state.markedForDelete;
-  const rescued = new Set(state.rescuedIds);
-  return state.markedForDelete.filter((a) => !rescued.has(a.id));
-}
-
-export function commitSessionReview(
-  state: TriageState,
-  deletedIds: string[],
-): { state: TriageState; newlyArchivedKeptIds: string[] } {
-  const deletedSet = new Set(deletedIds);
-  const rescuedSet = new Set(state.rescuedIds);
-  const keptFromReview: string[] = [];
-  const remainingMarked: PhotoAsset[] = [];
-
-  for (let i = 0; i < state.markedForDelete.length; i++) {
-    const asset = state.markedForDelete[i];
-    if (deletedSet.has(asset.id)) continue;
-    if (rescuedSet.has(asset.id)) {
-      keptFromReview.push(asset.id);
-    } else {
-      remainingMarked.push(asset);
-    }
-  }
-
-  const newlyArchivedKeptIds =
-    keptFromReview.length === 0
-      ? state.sessionKeptIds
-      : [...state.sessionKeptIds, ...keptFromReview];
-
-  return {
-    newlyArchivedKeptIds,
-    state: {
-      ...state,
-      markedForDelete: remainingMarked,
-      rescuedIds: [],
-      sessionKeptIds: [],
-      history: [],
-      batchReviewedCount: 0,
-      batchNumber: state.batchNumber + 1,
-      totalKeptCount: state.totalKeptCount + keptFromReview.length,
-      totalDeletedCount: state.totalDeletedCount + deletedIds.length,
-    },
-  };
-}
-
 export function getEffectiveBatchSize(state: TriageState, hasMoreAssets: boolean): number {
   if (hasMoreAssets) return state.batchSize;
   const availableInRoll = state.batchReviewedCount + state.queue.length;
   return Math.max(1, Math.min(state.batchSize, availableInRoll));
-}
-
-export function isBatchComplete(state: TriageState, hasMoreAssets: boolean): boolean {
-  if (state.batchReviewedCount >= state.batchSize) return true;
-  if (state.queue.length === 0 && !hasMoreAssets && state.markedForDelete.length > 0) {
-    return true;
-  }
-  return false;
 }
 
 export function formatFrameTag(batchReviewedCount: number): string {
