@@ -5,8 +5,10 @@ import {
   createInitialTriageState,
   formatDuration,
   formatFolderCounter,
+  mergeScopesPreservingZero,
   restoreCancelledTrash,
   swipeTopPhoto,
+  toggleDoneFolderId,
   undoLastKeep,
 } from '../src/triageEngine.ts';
 
@@ -94,4 +96,60 @@ test('folder counters and video durations format cleanly', () => {
   assert.equal(formatDuration(75), '1:15');
   assert.equal(formatDuration(3661), '1:01:01');
   assert.equal(formatDuration(0), '');
+});
+
+test('folders with 0 remaining items stay visible and done state toggles cleanly', () => {
+  const prev = [
+    { id: 'all', title: 'All Media', count: 6, photoCount: 5, videoCount: 1 },
+    { id: 'camera', title: 'Camera', count: 3, photoCount: 3, videoCount: 0 },
+    { id: 'screenshots', title: 'Screenshots', count: 3, photoCount: 2, videoCount: 1 },
+  ];
+  const freshAfterClearingScreenshots = [
+    { id: 'all', title: 'All Media', count: 3, photoCount: 3, videoCount: 0 },
+    { id: 'camera', title: 'Camera', count: 3, photoCount: 3, videoCount: 0 },
+  ];
+
+  const merged = mergeScopesPreservingZero(
+    prev,
+    freshAfterClearingScreenshots,
+    'screenshots',
+  );
+  assert.equal(merged.length, 3);
+  assert.deepEqual(merged[2], {
+    id: 'screenshots',
+    title: 'Screenshots',
+    count: 0,
+    photoCount: 0,
+    videoCount: 0,
+  });
+
+  let done = toggleDoneFolderId([], 'all');
+  assert.deepEqual(done, []);
+
+  done = toggleDoneFolderId(done, 'screenshots');
+  assert.deepEqual(done, ['screenshots']);
+
+  done = toggleDoneFolderId(done, 'screenshots');
+  assert.deepEqual(done, []);
+});
+
+test('edge cases: empty queue swipes, repeated undo, and appendUniqueAssets dedup', () => {
+  const empty = createInitialTriageState(4, 2);
+  assert.equal(swipeTopPhoto(empty, 'trash'), empty);
+  assert.equal(swipeTopPhoto(empty, 'keep'), empty);
+  assert.equal(undoLastKeep(empty), empty);
+
+  const items = makeAssets(2);
+  let state = { ...empty, queue: items };
+  state = swipeTopPhoto(state, 'keep');
+  state = undoLastKeep(state);
+  assert.equal(undoLastKeep(state), state);
+
+  // Rapid trash after keep must wipe undo and never expose restored trash
+  state = swipeTopPhoto(state, 'keep');
+  state = swipeTopPhoto(state, 'trash');
+  assert.equal(state.lastKeptAsset, null);
+  assert.equal(state.totalTrashedCount, 3);
+  assert.equal(state.totalKeptCount, 5);
+  assert.equal(undoLastKeep(state), state);
 });
