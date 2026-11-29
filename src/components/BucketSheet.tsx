@@ -1,6 +1,6 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Image } from 'expo-image';
-import React from 'react';
+import React, { useState } from 'react';
 import {
   ActivityIndicator,
   FlatList,
@@ -22,6 +22,8 @@ interface BucketSheetProps {
   isTrashing: boolean;
   isExitPrompt: boolean;
   errorMessage: string | null;
+  onRescueItem: (assetId: string) => void;
+  onRescueAll: () => void;
   onMoveToRecycleBin: () => void;
   onExitKeepInBucket: () => void;
   onClose: () => void;
@@ -31,35 +33,75 @@ const BucketCell = React.memo(
   ({
     entry,
     palette,
+    disabled,
+    onRescue,
   }: {
     entry: BucketEntry;
     palette: ContactSheetPalette;
+    disabled: boolean;
+    onRescue: (assetId: string) => void;
   }) => {
+    const [thumbError, setThumbError] = useState(false);
     const source =
       typeof entry.asset.uri === 'string'
         ? { uri: entry.asset.uri }
         : entry.asset.uri;
+    const cachePolicy =
+      typeof entry.asset.uri === 'string' &&
+      entry.asset.uri.startsWith('content://')
+        ? 'memory'
+        : 'memory-disk';
+
     return (
-      <View
+      <Pressable
+        disabled={disabled}
+        onPress={() => onRescue(entry.asset.id)}
         style={[
           styles.cell,
           {
             backgroundColor: palette.surface,
             borderColor: palette.outline,
+            opacity: disabled ? 0.65 : 1,
           },
         ]}
+        accessibilityRole="button"
+        accessibilityLabel={`Remove ${entry.asset.filename} from Trash Bucket`}
       >
-        <Image
-          source={source}
-          recyclingKey={entry.asset.id}
-          style={styles.thumb}
-          contentFit="cover"
-          cachePolicy="memory-disk"
-          decodeFormat="rgb"
-          priority="low"
-        />
+        {thumbError ? (
+          <View style={styles.thumbFallback}>
+            <Ionicons
+              name={
+                entry.asset.mediaType === 'video'
+                  ? 'videocam-off-outline'
+                  : 'image-outline'
+              }
+              size={22}
+              color={palette.inkMuted}
+            />
+          </View>
+        ) : (
+          <Image
+            source={source}
+            recyclingKey={entry.asset.id}
+            style={styles.thumb}
+            contentFit="cover"
+            cachePolicy={cachePolicy}
+            priority="low"
+            onError={() => setThumbError(true)}
+          />
+        )}
+        <View
+          pointerEvents="none"
+          style={[
+            styles.rescueBadge,
+            { backgroundColor: palette.frameBadgeBg },
+          ]}
+        >
+          <Ionicons name="close" size={12} color={palette.frameBadgeInk} />
+        </View>
         {entry.asset.mediaType === 'video' ? (
           <View
+            pointerEvents="none"
             style={[
               styles.videoBadge,
               { backgroundColor: palette.frameBadgeBg },
@@ -68,7 +110,7 @@ const BucketCell = React.memo(
             <Ionicons name="videocam" size={11} color={palette.frameBadgeInk} />
           </View>
         ) : null}
-      </View>
+      </Pressable>
     );
   },
 );
@@ -81,6 +123,8 @@ export function BucketSheet({
   isTrashing,
   isExitPrompt,
   errorMessage,
+  onRescueItem,
+  onRescueAll,
   onMoveToRecycleBin,
   onExitKeepInBucket,
   onClose,
@@ -138,8 +182,8 @@ export function BucketSheet({
             {count === 0
               ? 'Swipe left on photos or videos in any folder to queue them here cleanly with zero popups.'
               : isExitPrompt
-                ? `${count} ${count === 1 ? 'item is' : 'items are'} waiting in your Bucket. Move them to Android Recycle Bin before leaving?`
-                : 'Everything queued here moves straight to your Android Recycle Bin in one confirmation. Empty or restore permanently from your device Recycle Bin.'}
+                ? `${count} ${count === 1 ? 'item is' : 'items are'} waiting in your Bucket. Tap any item to rescue it, or move all to Android Recycle Bin before leaving.`
+                : 'Tap any item to rescue it out of the Bucket, or move all queued items to your Android Recycle Bin in one confirmation.'}
           </Text>
 
           {errorMessage ? (
@@ -172,7 +216,12 @@ export function BucketSheet({
               windowSize={5}
               removeClippedSubviews={Platform.OS === 'android'}
               renderItem={({ item }) => (
-                <BucketCell entry={item} palette={palette} />
+                <BucketCell
+                  entry={item}
+                  palette={palette}
+                  disabled={isTrashing}
+                  onRescue={onRescueItem}
+                />
               )}
             />
           ) : null}
@@ -223,22 +272,46 @@ export function BucketSheet({
                 </Text>
               </Pressable>
             ) : (
-              <Pressable
-                disabled={isTrashing}
-                onPress={onClose}
-                style={[
-                  styles.secondaryBtn,
-                  {
-                    backgroundColor: palette.surfaceTonal,
-                    borderColor: palette.outline,
-                    opacity: isTrashing ? 0.5 : 1,
-                  },
-                ]}
-              >
-                <Text style={[styles.secondaryBtnText, { color: palette.ink }]}>
-                  {count === 0 ? 'Close' : 'Keep Swiping'}
-                </Text>
-              </Pressable>
+              <View style={styles.secondaryRow}>
+                {count > 1 ? (
+                  <Pressable
+                    disabled={isTrashing}
+                    onPress={onRescueAll}
+                    style={[
+                      styles.secondaryBtn,
+                      styles.secondaryRowBtn,
+                      {
+                        backgroundColor: palette.surfaceTonal,
+                        borderColor: palette.outline,
+                        opacity: isTrashing ? 0.5 : 1,
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel="Remove all items from Trash Bucket"
+                  >
+                    <Text style={[styles.secondaryBtnText, { color: palette.ink }]}>
+                      Rescue All
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  disabled={isTrashing}
+                  onPress={onClose}
+                  style={[
+                    styles.secondaryBtn,
+                    count > 1 ? styles.secondaryRowBtn : undefined,
+                    {
+                      backgroundColor: palette.surfaceTonal,
+                      borderColor: palette.outline,
+                      opacity: isTrashing ? 0.5 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.secondaryBtnText, { color: palette.ink }]}>
+                    {count === 0 ? 'Close' : 'Keep Swiping'}
+                  </Text>
+                </Pressable>
+              </View>
             )}
           </View>
         </View>
@@ -327,6 +400,18 @@ const styles = StyleSheet.create({
     width: '100%',
     height: '100%',
   },
+  thumbFallback: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rescueBadge: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    borderRadius: 999,
+    padding: 3,
+  },
   videoBadge: {
     position: 'absolute',
     bottom: 4,
@@ -336,6 +421,13 @@ const styles = StyleSheet.create({
   },
   actions: {
     gap: SPACING.sm,
+  },
+  secondaryRow: {
+    flexDirection: 'row',
+    gap: SPACING.sm,
+  },
+  secondaryRowBtn: {
+    flex: 1,
   },
   primaryBtn: {
     minHeight: TOUCH_MIN + 4,
