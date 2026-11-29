@@ -24,8 +24,18 @@ export interface ScopeOption {
   videoCount?: number;
 }
 
+export interface BucketEntry {
+  asset: PhotoAsset;
+  scopeId: string;
+}
+
+export type KeptByFolderMap = Record<string, string[]>;
+
+export const LEGACY_KEPT_FOLDER_KEY = '__legacy__';
+
 export interface TriageState {
   queue: PhotoAsset[];
+  bucket: BucketEntry[];
   lastKeptAsset: PhotoAsset | null;
   folderReviewedCount: number;
   folderTrashedCount: number;
@@ -38,9 +48,11 @@ export interface TriageState {
 export function createInitialTriageState(
   totalKeptCount = 0,
   totalTrashedCount = 0,
+  initialBucket: BucketEntry[] = [],
 ): TriageState {
   return {
     queue: [],
+    bucket: initialBucket,
     lastKeptAsset: null,
     folderReviewedCount: 0,
     folderTrashedCount: 0,
@@ -71,19 +83,26 @@ export function appendUniqueAssets(
   return next;
 }
 
-export function swipeTopPhoto(state: TriageState, action: TriageAction): TriageState {
+export function swipeTopPhoto(
+  state: TriageState,
+  action: TriageAction,
+  scopeId = 'all',
+): TriageState {
   if (state.queue.length === 0) return state;
   const top = state.queue[0];
   const rest = state.queue.slice(1);
 
   if (action === 'trash') {
+    const alreadyInBucket = state.bucket.some((b) => b.asset.id === top.id);
     return {
       ...state,
       queue: rest,
+      bucket: alreadyInBucket
+        ? state.bucket
+        : [...state.bucket, { asset: top, scopeId }],
       lastKeptAsset: null,
       folderReviewedCount: state.folderReviewedCount + 1,
       folderTrashedCount: state.folderTrashedCount + 1,
-      totalTrashedCount: state.totalTrashedCount + 1,
     };
   }
 
@@ -100,7 +119,8 @@ export function swipeTopPhoto(state: TriageState, action: TriageAction): TriageS
 
 /**
  * Only accidental Keep swipes can be undone inside Flick.
- * Trashed items go straight to Android Recycle Bin and must be restored there.
+ * Left-swiped items wait in the Trash Bucket to move to Android Recycle Bin
+ * (and once moved to Recycle Bin must be restored from the device Recycle Bin).
  */
 export function undoLastKeep(state: TriageState): TriageState {
   const asset = state.lastKeptAsset;
@@ -123,20 +143,117 @@ export function undoLastKeep(state: TriageState): TriageState {
 }
 
 /**
- * Restores a card to the deck only if Android's Trash confirmation dialog
- * was cancelled before the item was moved to Recycle Bin.
+ * Removes items that were successfully moved to Android Recycle Bin (or already
+ * gone on disk) from the Trash Bucket and updates lifetime Recycle Bin count.
  */
-export function restoreCancelledTrash(
+export function commitBucketTrash(
   state: TriageState,
-  asset: PhotoAsset,
+  trashedIds: string[],
+  notFoundIds: string[] = [],
 ): TriageState {
+  if (trashedIds.length === 0 && notFoundIds.length === 0) return state;
+  const removedSet = new Set([...trashedIds, ...notFoundIds]);
   return {
     ...state,
-    queue: [asset, ...state.queue],
-    folderReviewedCount: Math.max(0, state.folderReviewedCount - 1),
-    folderTrashedCount: Math.max(0, state.folderTrashedCount - 1),
-    totalTrashedCount: Math.max(0, state.totalTrashedCount - 1),
+    bucket: state.bucket.filter((entry) => !removedSet.has(entry.asset.id)),
+    totalTrashedCount: state.totalTrashedCount + trashedIds.length,
   };
+}
+
+export function mergeKeptForFolder(
+  keptByFolder: KeptByFolderMap,
+  folderId: string,
+  ids: string[],
+): KeptByFolderMap {
+  if (ids.length === 0) return keptByFolder;
+  const key = folderId || 'all';
+  const existing = keptByFolder[key] ?? [];
+  const merged = new Set(existing);
+  let changed = false;
+  for (let i = 0; i < ids.length; i++) {
+    if (!merged.has(ids[i])) {
+      merged.add(ids[i]);
+      changed = true;
+    }
+  }
+  if (!changed) return keptByFolder;
+  return {
+    ...keptByFolder,
+    [key]: Array.from(merged),
+  };
+}
+
+export function clearKeptForFolder(
+  keptByFolder: KeptByFolderMap,
+  folderId: string,
+): KeptByFolderMap {
+  if (!folderId) return keptByFolder;
+  const next: KeptByFolderMap = { ...keptByFolder };
+  if (folderId === 'all') {
+    return {};
+  }
+  delete next[folderId];
+  delete next[LEGACY_KEPT_FOLDER_KEY];
+  return next;
+}
+
+export function countAllKeptIds(keptByFolder: KeptByFolderMap): number {
+  const unique = new Set<string>();
+  for (const list of Object.values(keptByFolder)) {
+    for (let i = 0; i < list.length; i++) {
+      unique.add(list[i]);
+    }
+  }
+  return unique.size;
+}
+
+export function getExcludedIdsForScope(
+  keptByFolder: KeptByFolderMap,
+  scopeId: string,
+  sessionKeptIds: string[],
+  bucket: BucketEntry[],
+  extraIds?: ReadonlySet<string>,
+): Set<string> {
+  const excluded = new Set<string>();
+
+  if (scopeId === 'all') {
+    for (const list of Object.values(keptByFolder)) {
+      for (let i = 0; i < list.length; i++) excluded.add(list[i]);
+    }
+  } else {
+    const folderIds = keptByFolder[scopeId];
+    if (folderIds) {
+      for (let i = 0; i < folderIds.length; i++) excluded.add(folderIds[i]);
+    }
+    const legacyIds = keptByFolder[LEGACY_KEPT_FOLDER_KEY];
+    if (legacyIds) {
+      for (let i = 0; i < legacyIds.length; i++) excluded.add(legacyIds[i]);
+    }
+  }
+
+  for (let i = 0; i < sessionKeptIds.length; i++) {
+    excluded.add(sessionKeptIds[i]);
+  }
+  for (let i = 0; i < bucket.length; i++) {
+    excluded.add(bucket[i].asset.id);
+  }
+  if (extraIds) {
+    extraIds.forEach((id) => excluded.add(id));
+  }
+  return excluded;
+}
+
+export function countBucketForScope(bucket: BucketEntry[], scopeId: string): number {
+  if (bucket.length === 0) return 0;
+  if (scopeId === 'all') return bucket.length;
+  let count = 0;
+  for (let i = 0; i < bucket.length; i++) {
+    const entry = bucket[i];
+    if (entry.scopeId === scopeId || entry.asset.albumId === scopeId) {
+      count++;
+    }
+  }
+  return count;
 }
 
 export function toggleDoneFolderId(
