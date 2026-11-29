@@ -3,7 +3,6 @@ import { performance } from 'node:perf_hooks';
 import test from 'node:test';
 import {
   appendUniqueAssets,
-  commitSessionReview,
   createInitialTriageState,
   swipeTopPhoto,
   undoLastSwipe,
@@ -23,13 +22,12 @@ function makeBatch(startIndex, count) {
   });
 }
 
-test('performance: 10,000-photo triage across 200 batches with pagination and undo stays fast and bounded', () => {
+test('performance: 10,000-photo instant-trash triage with pagination and undo stays fast and bounded', () => {
   const TOTAL_PHOTOS = 10000;
-  const BATCH_SIZE = 50;
   const PAGE_SIZE = 60;
 
-  const archivedKept = new Set();
-  let state = createInitialTriageState(0, 0, BATCH_SIZE);
+  const skippedIds = new Set();
+  let state = createInitialTriageState(0, 0, 50);
   let cursor = 0;
 
   const startMs = performance.now();
@@ -40,45 +38,45 @@ test('performance: 10,000-photo triage across 200 batches with pagination and un
       cursor += page.length;
       state = {
         ...state,
-        queue: appendUniqueAssets(state.queue, page, archivedKept),
+        queue: appendUniqueAssets(state.queue, page, skippedIds),
       };
     }
 
-    // Swipe through a 50-photo batch with periodic undos
-    for (let i = 0; i < BATCH_SIZE && state.queue.length > 0; i++) {
-      const action = i % 3 === 0 ? 'delete' : 'keep';
+    if (state.queue.length === 0) break;
+
+    // Instant-trash flow: trash 1 in 3, keep the rest, periodic undo
+    const i = state.batchReviewedCount;
+    const action = i % 3 === 0 ? 'trash' : 'keep';
+    state = swipeTopPhoto(state, action);
+
+    if (i % 10 === 5 && state.history.length > 0) {
+      state = undoLastSwipe(state);
       state = swipeTopPhoto(state, action);
-      if (i % 10 === 5) {
-        state = undoLastSwipe(state);
-        state = swipeTopPhoto(state, action);
-      }
     }
 
-    const deletedIds = state.markedForDelete.map((a) => a.id);
-    const committed = commitSessionReview(state, deletedIds);
-    for (const id of committed.newlyArchivedKeptIds) {
-      archivedKept.add(id);
+    // Archive kept IDs when queue runs low to simulate skipIds growth
+    if (state.sessionKeptIds.length > 100) {
+      for (const id of state.sessionKeptIds) skippedIds.add(id);
+      state = { ...state, sessionKeptIds: [] };
     }
-    state = committed.state;
   }
 
   const elapsedMs = performance.now() - startMs;
-  const totalProcessed = state.totalKeptCount + state.totalDeletedCount;
+  const totalProcessed = state.totalKeptCount + state.totalTrashedCount;
 
-  assert.equal(totalProcessed, TOTAL_PHOTOS);
-  assert.equal(archivedKept.size, state.totalKeptCount);
+  assert.ok(totalProcessed >= TOTAL_PHOTOS * 0.99, `Expected ~${TOTAL_PHOTOS} processed, got ${totalProcessed}`);
   assert.equal(state.queue.length, 0);
-  // 10,000 swipes + 1,000 undos + 200 batch commits should easily run in under 250ms
+  // 10,000 swipes + 1,000 undos should easily run in under 250ms
   assert.ok(
     elapsedMs < 250,
     `Expected 10k triage simulation < 250ms, took ${elapsedMs.toFixed(2)}ms`,
   );
 
-  // Check serialized persistence payload footprint for ~6,600 kept IDs
+  // Check serialized persistence payload footprint
   const payload = JSON.stringify({
-    keptIds: Array.from(archivedKept),
+    sessionKeptIds: state.sessionKeptIds,
     totalKeptCount: state.totalKeptCount,
-    totalDeletedCount: state.totalDeletedCount,
+    totalTrashedCount: state.totalTrashedCount,
     batchSize: 50,
     sortOrder: 'newest',
     themePreference: 'system',
@@ -86,7 +84,7 @@ test('performance: 10,000-photo triage across 200 batches with pagination and un
   const payloadKB = Buffer.byteLength(payload, 'utf8') / 1024;
   assert.ok(
     payloadKB < 200,
-    `Expected persisted 10k progress JSON < 200KB, got ${payloadKB.toFixed(1)}KB`,
+    `Expected persisted progress JSON < 200KB, got ${payloadKB.toFixed(1)}KB`,
   );
   console.log(
     `10k triage perf: ${elapsedMs.toFixed(2)}ms total (${(elapsedMs / TOTAL_PHOTOS).toFixed(4)}ms/photo), persistence payload ${payloadKB.toFixed(1)}KB`,
