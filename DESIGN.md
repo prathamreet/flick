@@ -96,13 +96,13 @@ components:
 
 Flick approaches high-volume mobile gallery cleanup like sorting negatives across a darkroom light table. Every screen keeps interface chrome restrained so untinted photographs command the viewport, paired with crisp tabular roll counters and unmistakable grease-pencil triage marks (`TOSS` vs `KEEP`).
 
-The system ships first-class Darkroom (`#141413`) and Daylight (`#F2EFE9`) schemes under Android's automatic system appearance setting (`userInterfaceStyle: "automatic"`), with an explicit appearance selector in Roll Settings. Generic purple/pink dating-app gradients, floating multi-card shadow stacks, and decorative chrome are deliberately avoided.
+The system ships first-class Darkroom (`#141413`) and Daylight (`#F2EFE9`) schemes under Android's automatic system appearance setting (`userInterfaceStyle: "automatic"`), with an explicit appearance selector in **Settings**. Generic purple/pink dating-app gradients, floating multi-card shadow stacks, and decorative chrome are deliberately avoided.
 
 **Key Characteristics:**
-- Untinted, border-framed photo specimen cards (`#21201E` darkroom / `#FFFFFF` daylight)
-- Tabular numeric frame indices (`01A`, `FRAME 001 / 050`, `ROLL 01`)
-- Semantic grease-pencil vermilion and contact-sheet emerald reserved exclusively for Toss/Delete and Keep/Rescue states
-- Minimum `48dp` Android touch targets across every dock button, chip, and modal control
+- Untinted, border-framed specimen cards (`#21201E` darkroom / `#FFFFFF` daylight)
+- Tabular numeric progress counters (`X / Y`, `N TRASHED · M KEPT`)
+- Semantic grease-pencil vermilion and contact-sheet emerald reserved exclusively for Trash and Keep/Rescue states
+- Minimum `48dp` Android touch targets across every dock button, chip, search bar, and modal control
 
 ## Colors
 
@@ -130,24 +130,24 @@ Restrained neutral surfaces paired with two semantic triage hues (`grease-vermil
 **Character:** Workhorse Material 3 legibility with strict `tabular-nums` alignment on every changing counter, dimension, and roll index so numbers never jitter during fast swiping.
 
 ### Hierarchy
-- **Brand / Headline** (`700`, `24px`, `-0.4px` tracking): `Flick` top-bar wordmark.
-- **Title** (`700`, `20px`): Sheet titles (`Roll Settings`, `Review Roll 01`) and drag stamps (`20px`, `800` weight, `1.5px` tracking).
-- **Body / Button Label** (`600–700`, `14–16px`): Primary `Toss` / `Keep` / `Delete` actions and album list items.
-- **Metadata / Caption** (`400–600`, `12–13px`, `tabular-nums`): Filename, dimensions, capture date, and bottom batch summary.
-- **Roll & Frame Counter** (`700`, `11–12px`, `0.6–1.1px` tracking, uppercase, `tabular-nums`): `FRAME 001 / 050`, `ROLL 01`, and `01A` corner frame tags.
+- **Brand / Headline** (`700`, `24px`, `-0.4px` tracking): `FolderBrowser` title & header mark.
+- **Title** (`700`, `20px`): Sheet titles (`Settings`, `Trash Bucket (N)`) and drag stamps (`20px`, `800` weight, `1.5px` tracking).
+- **Body / Button Label** (`600–700`, `14–16px`): Primary `Trash` / `Keep` / `Move to Recycle Bin` actions and folder rows.
+- **Metadata / Caption** (`400–600`, `12–13px`, `tabular-nums`): Filename, dimensions, capture date, and folder summary.
+- **Folder & Progress Counter** (`700`, `11–12px`, `0.6–1.1px` tracking, uppercase, `tabular-nums`): `12 / 140`, `2 TRASHED · 10 KEPT`, and corner frame tags.
 
 ### Named Rules
-**The Tabular Counter Rule.** Every numeric counter (`FRAME`, `ROLL`, `Review (N)`, album totals, review cell indices) sets `fontVariant: ['tabular-nums']`.
+**The Tabular Counter Rule.** Every numeric counter (`X / Y`, `Bin (N)`, folder totals) sets `fontVariant: ['tabular-nums']`.
 
 ## Layout
 
-Single-column portrait shell capped at `480px` max width on wide screens, anchored inside `SafeAreaView` (`edges={['top', 'bottom']}`) for Android edge-to-edge window insets. Primary viewport splits cleanly into:
-1. `48dp` top bar (`Flick` wordmark + Scope pill)
-2. `ROLL` / `FRAME` tabular strip + `4dp` progress bar
+Single-column portrait shell capped at `480px` max width on wide screens, anchored inside `SafeAreaView` (`edges={['top', 'bottom']}`) for Android edge-to-edge window insets. Primary Swipe Deck viewport splits cleanly into:
+1. `48dp` top bar (`< Folder` pill + `Bin (N)` pill + `Done` toggle + `Settings` button)
+2. Tabular folder counter strip (`X / Y` and `M TRASHED · K KEPT`) + `4dp` progress bar
 3. Full-height `SwipeCard` stage (`flex: 1`)
-4. Thumb-zone `56dp` 3-button dock (`Toss`, `Undo`, `Keep`) + `56dp` bottom review strip (`Review (N)`).
+4. Thumb-zone `56dp` 3-button dock (`Trash`, fixed-slot `Undo`, `Keep`).
 
-End-of-session review renders a dense 3-column square thumbnail grid (`32%` max width, `8dp` gap) with a sticky bottom action footer.
+`BucketSheet` renders a virtualized 4-column square thumbnail grid (`FlatList`) where tapping any thumbnail rescues it out of the Bucket, paired with `Rescue All` and a sticky `Move N to Recycle Bin` action footer.
 
 ## Elevation & Depth
 
@@ -173,17 +173,17 @@ Flat tonal layering with `1px` structural hairline borders (`#363430` darkroom /
 - **Style:** `48dp` pill (`surfaceTonal` fill + `1px` `outline`), active selection flips to `accent` fill with `onAccent` text.
 
 ### Cards / Containers
-- **Specimen Card (`SwipeCard`):** `16px` radius, `8px` inner padding, `1px` `outline` border, edge-to-edge `cover` photo frame (tap toggles `contain` inspection), top-left `01A` frame tag, single-line filename + `width×height · date` footer.
-- **Review Grid Cell (`SessionReview`):** `1:1` aspect ratio, `12px` radius, `2px` semantic status border (`toss` or `keep`), corner numeric index (`01`), and `24px` bottom-right status badge.
+- **Specimen Card (`SwipeCard`):** `16px` radius, `8px` inner padding, `1px` `outline` border, edge-to-edge `cover` photo/video frame (tap toggles `contain` inspection; video badge opens external player), top-left frame tag, single-line filename + `width×height · date` footer.
+- **Trash Bucket Grid Cell (`BucketSheet`):** `1:1` aspect ratio thumbnail in a 4-column virtualized `FlatList`, `10px` radius, `1px` `outline` border, top-right rescue badge (`x`) and error fallback state.
 
 ## Do's and Don'ts
 
 ### Do:
-- **Do** keep photographs completely untinted and free of text captions over the image center; only corner frame tags (`01A`) and active-drag `TOSS`/`KEEP` stamps sit over the frame.
+- **Do** keep photographs completely untinted and free of text captions over the image center; only corner frame/video badges and active-drag `TRASH`/`KEEP` stamps sit over the frame.
 - **Do** keep every interactive touch target at `>= 48dp` (`TOUCH_MIN`) with `>= 8dp` spacing between adjacent dock targets.
-- **Do** clamp displayed batch totals (`effectiveBatchSize`) when fewer than `batchSize` photos remain in a roll.
+- **Do** keep disabled `Undo` in layout with fixed dock geometry so `Trash`/`Keep` never shift horizontally.
 
 ### Don't:
 - **Don't** use raw `#E5482E` or `#2E9E6B` behind `#FFFFFF` text; always use the darkened filled variants (`#C43118` / `#1C7C50`) for white-on-color AA contrast.
-- **Don't** load or serialize 10,000+ gallery entries synchronously during a swipe gesture; keep pagination chunked and persistence debounced.
-- **Don't** interrupt left-swipes with per-photo delete modals; hold deletions for the end-of-session `SessionReview` grid.
+- **Don't** load or serialize 10,000+ gallery entries synchronously during a swipe gesture; keep MediaStore queries keyset-paginated and persistence debounced/sharded.
+- **Don't** interrupt left-swipes with per-photo delete modals; queue left-swiped items in the persistent Trash Bucket (`BucketSheet`) until the user rescues or confirms **Move to Recycle Bin**.
