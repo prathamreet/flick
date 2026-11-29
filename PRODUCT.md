@@ -8,33 +8,34 @@ android
 
 ## Stack
 
-Expo (React Native) — chosen with the user for fast Android performance, native MediaStore gallery access via Expo MediaLibrary, and local testing without Android Studio (Expo Go on phone + web/unit tests locally).
+Expo (React Native + local Kotlin module `flick-trash`) — chosen with the user for fast Android performance, direct Android `MediaStore` keyset queries and Recycle Bin requests (`createTrashRequest` / `MANAGE_MEDIA`), plus web preview and Node unit tests locally.
 
 ## Users
 
-An Android phone owner with a backlog of ~10,000+ gallery images who wants to triage and delete unwanted photos quickly with one-handed gestures instead of tediously tapping checkboxes in a grid.
+An Android phone owner with a backlog of ~10,000+ photos and videos who wants to clean folders quickly with one-handed gestures instead of tediously tapping checkboxes in a grid.
 
 ## Product Purpose
 
-**Flick** turns photo cleanup into a fast, focused card-triage flow: swipe left to mark a photo for deletion, swipe right to keep it, work through manageable sessions (e.g., 50 photos per batch), and review the session's marked photos before confirming final deletion on the device.
+**Flick** turns photo and video cleanup into a focused three-stage flow: pick a folder in the **Folder Browser**, swipe through untriaged cards in the **Swipe Deck** (swipe left to toss into the persistent **Trash Bucket**, swipe right to keep), and review or rescue items inside the **Trash Bucket** before confirming one batch move to the Android Recycle Bin.
 
 ## Positioning
 
-Unlike standard gallery grid apps that require slow multi-select tapping or full-cloud cleaners that push subscriptions, Flick is local-first, offline-capable, and built around high-speed swipe sessions with an explicit end-of-session review gate so users move fast without accidental permanent loss.
+Unlike standard gallery grid apps that require slow multi-select tapping or full-cloud cleaners that push subscriptions, Flick is strictly offline, local-first, and pairs high-speed swiping with a persistent cross-folder Trash Bucket and native Android Recycle Bin safety—never permanently deleting files.
 
 ## Operating Context
 
 - Primary usage is one-handed on an Android phone (portrait orientation, compact screens, dark or mixed indoor ambient light).
-- Users sort large existing libraries (10,000+ photos) in short bursts (a few minutes at a time), picking up where they left off across sessions.
-- Deletion uses Android MediaStore batch confirmation at the end of a session rather than interrupting every swipe.
-- Local testing on the development machine runs without Android Studio (unit/logic tests and web preview/Expo Go).
+- Users clean large existing libraries (10,000+ photos & videos) folder by folder across multiple sessions without losing kept or bucketed state on app backgrounding or restart.
+- Left-swiped items wait safely in a persistent Trash Bucket across folders until the user taps **Trash Bucket** or exits, avoiding per-swipe OS trash popups.
+- Local verification runs without Android Studio (TypeScript checks, Node unit/perf/config tests, and Metro web preview).
 
 ## Capabilities and Constraints
 
-- **Core swipe mechanic:** Swipe left to mark for deletion, swipe right to keep, with tap/button fallback and instant Undo for the previous swipe.
-- **End-of-session review:** After each batch (e.g., 50 photos, configurable), show all left-swiped photos in a review grid where any photo can be rescued back to "Keep" before confirming OS deletion.
-- **10k-scale performance & progress:** Paginated loading from device MediaLibrary (never loading 10,000 URIs into memory at once), persisted triage progress (so kept/reviewed photos aren't re-shown), and simple filtering/slicing (All Photos, Screenshots, Recent/Oldest, or by Album) to break up huge libraries.
-- **No backend / no account / no cloud upload:** Everything stays strictly on-device.
+- **Core swipe mechanic:** Swipe left to queue into **Trash Bucket**, swipe right to **Keep**, with accessible dock buttons and in-deck **Undo Keep**.
+- **Persistent Trash Bucket & Rescue (`BucketSheet`):** View all queued left-swiped items across folders, tap any thumbnail to rescue it back to the deck, tap **Rescue All**, or tap **Move N to Recycle Bin** via Android `MediaStore.createTrashRequest` (or zero-popup `IS_TRASHED = 1` when optional *Manage Media* is granted on Android 12+).
+- **Folder Browser & Progress:** Lists `All Media`, MediaStore folders (including `0`-item finished folders), SAF-picked custom folders (**Browse Phone Folder...**), **Set Done** completion toggles, and **Review Again** to re-inspect previously kept items per folder.
+- **10k-scale performance & sharded storage:** Keyset-paginated Android MediaStore loading (`(DATE_MODIFIED, _ID)`), sharded `AsyncStorage` Bucket chunks, per-folder kept persistence, sort filters (`Newest`/`Oldest`), and media type filters (`Photos & Videos`, `Photos Only`, `Videos Only`).
+- **No backend / no account / no cloud upload / no backup leakage:** Everything stays strictly on-device (`allowBackup: false`).
 - **Undecided / deferred unless needed:** Duplicate/blur AI detection, cloud sync, video trimming.
 
 ## Brand Commitments
@@ -43,10 +44,10 @@ Unlike standard gallery grid apps that require slow multi-select tapping or full
 
 ## Product Principles
 
-1. **Speed without anxiety:** Swiping must feel instant and responsive, while actual deletion waits behind the end-of-session review.
-2. **Respect 10k scale:** Memory, pagination, and persisted progress must handle 10,000+ assets smoothly without lag or losing where the user stopped.
-3. **One-handed clarity:** Primary actions, undo, and session progress live comfortably within thumb reach on Android.
-4. **Simple, minimal surface (YAGNI):** Every screen serves the triage loop—Start/Pick scope, Swipe Deck, Session Review—nothing extra.
+1. **Speed without anxiety:** Swiping feels instant without OS modal interruptions, while every left-swiped item remains inspectable and rescuable in the Trash Bucket before Recycle Bin confirmation.
+2. **Respect 10k scale:** Keyset pagination, memory-aware image caching, and sharded persistence handle 10,000+ photos & videos smoothly without stalling past page boundaries.
+3. **One-handed clarity:** Primary **Trash**, **Undo**, and **Keep** actions live comfortably within thumb reach, with folder scope and **Bin (N)** pinned at the top.
+4. **Simple, minimal surface (YAGNI):** Every view serves the cleanup loop—Folder Browser, Swipe Deck, Trash Bucket, Settings—nothing extra.
 
 ## Accessibility & Inclusion
 
