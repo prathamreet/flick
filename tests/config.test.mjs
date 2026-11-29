@@ -65,25 +65,41 @@ test('withReleaseSigning targets release buildType without altering debug signin
     }
 }`;
 
+  const gradleProps = [
+    { type: 'property', key: 'expo.gif.enabled', value: 'true' },
+    { type: 'property', key: 'expo.webp.enabled', value: 'true' },
+  ];
+  const withGradleProperties = (cfg, fn) => {
+    const mod = { modResults: gradleProps };
+    return { ...cfg, _props: fn(mod).modResults };
+  };
   const withAppBuildGradle = (cfg, fn) => {
     const mod = { modResults: { contents: sampleGradle } };
-    return fn(mod).modResults.contents;
+    return { ...cfg, _gradle: fn(mod).modResults.contents };
   };
   assert.ok(pluginSrc.includes('withAppBuildGradle'));
 
   const fn = new Function('require', 'module', 'exports', pluginSrc);
   const mod = { exports: null };
   fn(
-    (id) => (id === 'expo/config-plugins' ? { withAppBuildGradle } : require(id)),
+    (id) =>
+      id === 'expo/config-plugins'
+        ? { withAppBuildGradle, withGradleProperties }
+        : require(id),
     mod,
     {},
   );
-  const out = mod.exports({});
-  assert.match(out, /debug\s*\{\s*signingConfig signingConfigs\.debug/);
+  const res = mod.exports({});
+  assert.match(res._gradle, /debug\s*\{\s*signingConfig signingConfigs\.debug/);
   assert.match(
-    out,
+    res._gradle,
     /release\s*\{\s*signingConfig System\.getenv\("RELEASE_STORE_FILE"\) \? signingConfigs\.release : signingConfigs\.debug/,
   );
+  const propMap = Object.fromEntries(res._props.map((p) => [p.key, p.value]));
+  assert.equal(propMap['expo.gif.enabled'], 'false');
+  assert.equal(propMap['expo.webp.enabled'], 'false');
+  assert.equal(propMap['android.enableShrinkResourcesInReleaseBuilds'], 'true');
+  assert.equal(propMap['EX_DEV_CLIENT_NETWORK_INSPECTOR'], 'false');
 });
 
 test('source files avoid bloated @expo/vector-icons barrel import', () => {
