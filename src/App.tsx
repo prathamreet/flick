@@ -15,10 +15,8 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { ScopeSheet } from './components/ScopeSheet';
-import { SessionReview } from './components/SessionReview';
 import { SwipeCard, SwipeCardHandle } from './components/SwipeCard';
 import {
-  deleteAssetBatch,
   fetchUntriagedPage,
   getDemoAssets,
   getDemoScopes,
@@ -27,21 +25,18 @@ import {
   requestGalleryPermission,
   saveArchivedKeptIds,
   saveSessionMeta,
+  trashAsset,
 } from './galleryService';
 import { getPalette, RADII, SPACING, ThemePreference, TOUCH_MIN } from './theme';
 import {
   appendUniqueAssets,
-  commitSessionReview,
   createInitialTriageState,
   formatFrameCounter,
   formatFrameTag,
   getEffectiveBatchSize,
-  getPendingDeleteAssets,
-  isBatchComplete,
   ScopeOption,
   SortOrder,
   swipeTopPhoto,
-  toggleRescueAsset,
   TriageAction,
   TriageState,
   undoLastSwipe,
@@ -65,10 +60,7 @@ function FlickMain() {
   const [hasMoreAssets, setHasMoreAssets] = useState(false);
   const [endCursor, setEndCursor] = useState<string | undefined>(undefined);
   const [isFetchingMore, setIsFetchingMore] = useState(false);
-  const [reviewOpen, setReviewOpen] = useState(false);
   const [scopeSheetOpen, setScopeSheetOpen] = useState(false);
-  const [isDeleting, setIsDeleting] = useState(false);
-  const [reviewError, setReviewError] = useState<string | null>(null);
   const [toastText, setToastText] = useState<string | null>(null);
 
   const cardRef = useRef<SwipeCardHandle>(null);
@@ -78,7 +70,7 @@ function FlickMain() {
     (snapshot: {
       sessionKeptIds: string[];
       totalKeptCount: number;
-      totalDeletedCount: number;
+      totalTrashedCount: number;
       batchSize: number;
       sortOrder: SortOrder;
       themePreference: ThemePreference;
@@ -111,7 +103,6 @@ function FlickMain() {
 
       setIsFetchingMore(true);
       try {
-        // Fetch a small initial batch first so the top card renders immediately on 10k libraries.
         const page = await fetchUntriagedPage({
           scopeId: params.scopeId,
           sortOrder: params.order,
@@ -138,7 +129,7 @@ function FlickMain() {
       setTriage({
         ...createInitialTriageState(
           progress.totalKeptCount,
-          progress.totalDeletedCount,
+          progress.totalTrashedCount,
           progress.batchSize,
         ),
         sessionKeptIds: progress.sessionKeptIds,
@@ -182,7 +173,7 @@ function FlickMain() {
   const latestSnapshotRef = useRef({
     sessionKeptIds: triage.sessionKeptIds,
     totalKeptCount: triage.totalKeptCount,
-    totalDeletedCount: triage.totalDeletedCount,
+    totalTrashedCount: triage.totalTrashedCount,
     batchSize: triage.batchSize,
     sortOrder,
     themePreference,
@@ -190,13 +181,13 @@ function FlickMain() {
   latestSnapshotRef.current = {
     sessionKeptIds: triage.sessionKeptIds,
     totalKeptCount: triage.totalKeptCount,
-    totalDeletedCount: triage.totalDeletedCount,
+    totalTrashedCount: triage.totalTrashedCount,
     batchSize: triage.batchSize,
     sortOrder,
     themePreference,
   };
 
-  // Debounced metadata persistence keeps swipes <2KB JSON instead of re-serializing 10k IDs.
+  // Debounced metadata persistence
   useEffect(() => {
     if (permissionState === 'loading') return;
     const timer = setTimeout(() => {
@@ -210,7 +201,7 @@ function FlickMain() {
     themePreference,
     triage.batchSize,
     triage.sessionKeptIds,
-    triage.totalDeletedCount,
+    triage.totalTrashedCount,
     triage.totalKeptCount,
   ]);
 
@@ -226,7 +217,7 @@ function FlickMain() {
     return () => sub.remove();
   }, [permissionState, persistMetaNow]);
 
-  // Prefetch next MediaStore page smoothly before the buffered queue runs low.
+  // Prefetch next MediaStore page when queue runs low
   useEffect(() => {
     if (
       permissionState !== 'granted' ||
@@ -243,9 +234,6 @@ function FlickMain() {
     const excluded = new Set(archivedKeptSetRef.current);
     for (let i = 0; i < triage.sessionKeptIds.length; i++) {
       excluded.add(triage.sessionKeptIds[i]);
-    }
-    for (let i = 0; i < triage.markedForDelete.length; i++) {
-      excluded.add(triage.markedForDelete[i].id);
     }
 
     void fetchUntriagedPage({
@@ -275,12 +263,11 @@ function FlickMain() {
     permissionState,
     selectedScopeId,
     sortOrder,
-    triage.markedForDelete,
     triage.queue.length,
     triage.sessionKeptIds,
   ]);
 
-  // Pre-warm disk cache for the next 3 photos without bloating RAM with decoded bitmaps.
+  // Disk-prefetch next 3 photos
   useEffect(() => {
     if (Platform.OS === 'web') return;
     const uris: string[] = [];
@@ -292,13 +279,6 @@ function FlickMain() {
       void Image.prefetch(uris, 'disk');
     }
   }, [triage.queue]);
-
-  // Free decoded full-screen swipe bitmaps when opening the review grid.
-  useEffect(() => {
-    if (Platform.OS !== 'web' && reviewOpen) {
-      void Image.clearMemoryCache();
-    }
-  }, [reviewOpen]);
 
   useEffect(() => {
     if (!toastText) return;
@@ -319,43 +299,66 @@ function FlickMain() {
     (action: TriageAction) => {
       if (Platform.OS !== 'web') {
         void Haptics.impactAsync(
-          action === 'delete'
+          action === 'trash'
             ? Haptics.ImpactFeedbackStyle.Medium
             : Haptics.ImpactFeedbackStyle.Light,
         );
       }
+
       setTriage((prev) => {
-        const next = swipeTopPhoto(prev, action);
-        if (isBatchComplete(next, hasMoreAssets)) {
-          if (next.markedForDelete.length > 0) {
-            setReviewOpen(true);
-          } else {
-            const committed = commitSessionReview(next, []);
-            mergeArchivedKept(committed.newlyArchivedKeptIds);
-            setToastText(`Roll ${String(next.batchNumber).padStart(2, '0')} kept`);
-            return committed.state;
-          }
+        const topAsset = prev.queue[0];
+        if (!topAsset) return prev;
+
+        if (action === 'trash') {
+          // Fire-and-forget: trash immediately, show snackbar
+          void trashAsset(topAsset.id, permissionState === 'demo').then((ok) => {
+            if (!ok) {
+              setToastText('Trash cancelled — photo restored');
+              setTriage((s) => ({
+                ...s,
+                queue: [topAsset, ...s.queue],
+                history: s.history.slice(0, -1),
+                batchReviewedCount: Math.max(0, s.batchReviewedCount - 1),
+                totalTrashedCount: Math.max(0, s.totalTrashedCount - 1),
+              }));
+            } else {
+              setToastText('Moved to Trash');
+              if (permissionState === 'granted') {
+                void loadScopes().then((res) => setScopes(res.scopes));
+              }
+            }
+          });
         }
-        return next;
+
+        return swipeTopPhoto(prev, action);
       });
     },
-    [hasMoreAssets, mergeArchivedKept],
+    [permissionState],
   );
 
   const handleUndo = useCallback(() => {
-    setTriage((prev) => undoLastSwipe(prev));
+    setTriage((prev) => {
+      const last = prev.history[prev.history.length - 1];
+      if (!last) return prev;
+      // For trash undo: photo comes back to queue (already trashed on device,
+      // but we show it again so user can re-decide or accept it's gone)
+      if (last.action === 'trash') {
+        setToastText('Note: photo may still be in device Trash');
+      }
+      return undoLastSwipe(prev);
+    });
   }, []);
 
   useEffect(() => {
-    if (Platform.OS !== 'web' || reviewOpen || scopeSheetOpen) return;
+    if (Platform.OS !== 'web' || scopeSheetOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft') cardRef.current?.triggerSwipe('delete');
+      if (e.key === 'ArrowLeft') cardRef.current?.triggerSwipe('trash');
       if (e.key === 'ArrowRight') cardRef.current?.triggerSwipe('keep');
       if (e.key.toLowerCase() === 'z' || e.key === 'Backspace') handleUndo();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleUndo, reviewOpen, scopeSheetOpen]);
+  }, [handleUndo, scopeSheetOpen]);
 
   const handleScopeChange = async (nextScopeId: string) => {
     mergeArchivedKept(triage.sessionKeptIds);
@@ -363,8 +366,6 @@ function FlickMain() {
     setTriage((prev) => ({
       ...prev,
       batchReviewedCount: 0,
-      markedForDelete: [],
-      rescuedIds: [],
       sessionKeptIds: [],
       history: [],
     }));
@@ -381,8 +382,6 @@ function FlickMain() {
     setTriage((prev) => ({
       ...prev,
       batchReviewedCount: 0,
-      markedForDelete: [],
-      rescuedIds: [],
       sessionKeptIds: [],
       history: [],
     }));
@@ -402,8 +401,6 @@ function FlickMain() {
       ...prev,
       batchNumber: 1,
       batchReviewedCount: 0,
-      markedForDelete: [],
-      rescuedIds: [],
       sessionKeptIds: [],
       history: [],
     }));
@@ -415,17 +412,8 @@ function FlickMain() {
     setToastText('Previously kept photos restored to queue');
   };
 
-  const handleToggleRescue = useCallback((id: string) => {
-    setTriage((prev) => toggleRescueAsset(prev, id));
-  }, []);
-
-  const handleReturnFromReview = useCallback(() => {
-    setReviewError(null);
-    setReviewOpen(false);
-  }, []);
-
   const handlePressToss = useCallback(() => {
-    cardRef.current?.triggerSwipe('delete');
+    cardRef.current?.triggerSwipe('trash');
   }, []);
 
   const handlePressKeep = useCallback(() => {
@@ -433,66 +421,6 @@ function FlickMain() {
   }, []);
 
   const handleOpenScope = useCallback(() => setScopeSheetOpen(true), []);
-  const handleOpenReview = useCallback(() => setReviewOpen(true), []);
-
-  const handleKeepAllAndContinue = useCallback(() => {
-    setReviewError(null);
-    setTriage((prev) => {
-      const committed = commitSessionReview(
-        { ...prev, rescuedIds: prev.markedForDelete.map((a) => a.id) },
-        [],
-      );
-      mergeArchivedKept(committed.newlyArchivedKeptIds);
-      return committed.state;
-    });
-    setReviewOpen(false);
-    setToastText('Batch photos kept');
-  }, [mergeArchivedKept]);
-
-  const handleConfirmDelete = useCallback(async () => {
-    const pending = getPendingDeleteAssets(triage);
-    if (pending.length === 0) {
-      handleKeepAllAndContinue();
-      return;
-    }
-
-    setIsDeleting(true);
-    setReviewError(null);
-    try {
-      const result = await deleteAssetBatch(
-        pending.map((a) => a.id),
-        permissionState === 'demo',
-      );
-      if (result.cancelled) {
-        setReviewError('Deletion cancelled on device — nothing was removed.');
-        return;
-      }
-
-      setTriage((prev) => {
-        const committed = commitSessionReview(prev, result.deletedIds);
-        mergeArchivedKept(committed.newlyArchivedKeptIds);
-        return committed.state;
-      });
-      setReviewOpen(false);
-      setToastText(
-        `Deleted ${result.deletedIds.length} ${
-          result.deletedIds.length === 1 ? 'photo' : 'photos'
-        }`,
-      );
-      if (permissionState === 'granted') {
-        const updatedScopes = await loadScopes();
-        setScopes(updatedScopes.scopes);
-      }
-    } catch {
-      setReviewError('Could not complete deletion. Try again or keep photos.');
-    } finally {
-      setIsDeleting(false);
-    }
-  }, [handleKeepAllAndContinue, mergeArchivedKept, permissionState, triage]);
-
-  const handleConfirmDeletePress = useCallback(() => {
-    void handleConfirmDelete();
-  }, [handleConfirmDelete]);
 
   const activeScope = scopes.find((s) => s.id === selectedScopeId) ?? {
     id: 'all',
@@ -540,8 +468,8 @@ function FlickMain() {
             </Text>
             <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
               Flick reads your local gallery directly on your phone. Nothing is
-              uploaded, and left-swiped photos wait in a review grid before Android
-              deletes them.
+              uploaded. Left swipe sends a photo to Android Trash — you can
+              recover it from your device gallery within 30 days.
             </Text>
             <Pressable
               onPress={() => void bootstrap(false)}
@@ -566,20 +494,6 @@ function FlickMain() {
               </Text>
             </Pressable>
           </View>
-        ) : reviewOpen ? (
-          <SessionReview
-            palette={palette}
-            batchNumber={triage.batchNumber}
-            markedAssets={triage.markedForDelete}
-            rescuedIds={triage.rescuedIds}
-            canReturnToDeck={triage.queue.length > 0}
-            isDeleting={isDeleting}
-            errorMessage={reviewError}
-            onToggleRescue={handleToggleRescue}
-            onConfirmDelete={handleConfirmDeletePress}
-            onKeepAllAndContinue={handleKeepAllAndContinue}
-            onReturnToDeck={handleReturnFromReview}
-          />
         ) : (
           <View style={styles.deckShell}>
             <View style={styles.topBar}>
@@ -612,7 +526,7 @@ function FlickMain() {
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel="Change album scope, order, or batch size"
+                accessibilityLabel="Change album scope or sort order"
               >
                 <Text
                   numberOfLines={1}
@@ -682,8 +596,8 @@ function FlickMain() {
                     Roll Complete
                   </Text>
                   <Text style={[styles.stateBody, { color: palette.inkMuted }]}>
-                    Kept {triage.totalKeptCount.toLocaleString()} · Deleted{' '}
-                    {triage.totalDeletedCount.toLocaleString()} across this device.
+                    Kept {triage.totalKeptCount.toLocaleString()} · Trashed{' '}
+                    {triage.totalTrashedCount.toLocaleString()} across this device.
                   </Text>
                   <Pressable
                     onPress={() => setScopeSheetOpen(true)}
@@ -712,11 +626,11 @@ function FlickMain() {
                   },
                 ]}
                 accessibilityRole="button"
-                accessibilityLabel="Mark photo to delete"
+                accessibilityLabel="Send photo to Trash"
               >
-                <Ionicons name="close" size={20} color={palette.onToss} />
+                <Ionicons name="trash-outline" size={20} color={palette.onToss} />
                 <Text style={[styles.dockActionText, { color: palette.onToss }]}>
-                  Toss
+                  Trash
                 </Text>
               </Pressable>
 
@@ -754,51 +668,6 @@ function FlickMain() {
                 <Ionicons name="checkmark" size={20} color={palette.onKeep} />
                 <Text style={[styles.dockActionText, { color: palette.onKeep }]}>
                   Keep
-                </Text>
-              </Pressable>
-            </View>
-
-            <View
-              style={[
-                styles.bottomStrip,
-                {
-                  backgroundColor: palette.surface,
-                  borderColor: palette.outline,
-                },
-              ]}
-            >
-              <Text style={[styles.bottomStats, { color: palette.inkMuted }]}>
-                {triage.markedForDelete.length} marked ·{' '}
-                {Math.max(0, effectiveBatchSize - triage.batchReviewedCount)} left in
-                roll
-              </Text>
-              <Pressable
-                disabled={triage.markedForDelete.length === 0}
-                onPress={handleOpenReview}
-                style={[
-                  styles.reviewPill,
-                  {
-                    backgroundColor:
-                      triage.markedForDelete.length > 0
-                        ? palette.tossFilled
-                        : palette.surfaceTonal,
-                    opacity: triage.markedForDelete.length > 0 ? 1 : 0.72,
-                  },
-                ]}
-                accessibilityRole="button"
-              >
-                <Text
-                  style={[
-                    styles.reviewPillText,
-                    {
-                      color:
-                        triage.markedForDelete.length > 0
-                          ? '#FFFFFF'
-                          : palette.inkMuted,
-                    },
-                  ]}
-                >
-                  Review ({triage.markedForDelete.length})
                 </Text>
               </Pressable>
             </View>
@@ -963,34 +832,6 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  bottomStrip: {
-    minHeight: 56,
-    borderRadius: RADII.md,
-    borderWidth: 1,
-    paddingLeft: SPACING.md,
-    paddingRight: SPACING.xs,
-    paddingVertical: SPACING.xs,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: SPACING.sm,
-  },
-  bottomStats: {
-    fontSize: 13,
-    fontVariant: ['tabular-nums'],
-  },
-  reviewPill: {
-    minHeight: TOUCH_MIN,
-    paddingHorizontal: SPACING.md,
-    borderRadius: RADII.pill,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  reviewPillText: {
-    fontSize: 13,
-    fontWeight: '700',
-    fontVariant: ['tabular-nums'],
   },
   centerState: {
     flex: 1,
